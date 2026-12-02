@@ -1,38 +1,12 @@
 {
   app: {
-    signingConfigs: [
-      {
-        name: 'default',
-        type: 'HarmonyOS',
-        material: {
-          certpath: 'C:\\Users\\wuqiy\\.ohos\\config\\default_MyApplication_xBkVc1dox8PJq9WzpBauCTDFDoIMEKrZq2zq6pRPfU=.cer',
-          keyAlias: 'debugKey',
-          keyPassword: '***REMOVED***',
-          profile: 'C:\\Users\\wuqiy\\.ohos\\config\\default_MyApplication_xBkVc1dox8PJq9WzpBauCTDFDoIMEKrZq2zq6pRPfU=.p7b',
-          signAlg: 'SHA256withECDSA',
-          storeFile: 'C:\\Users\\wuqiy\\.ohos\\config\\default_MyApplication_xBkVc1dox8PJq9WzpBauCTDFDoIMEKrZq2zq6pRPfU=.p12',
-          storePassword: '***REMOVED***',
-        },
-      },
-      {
-        name: 'release',
-        type: 'HarmonyOS',
-        material: {
-          storeFile: 'C:/Users/wuqiy/Documents/certificates/wujijizhang_release_key.p12',
-          storePassword: '***REMOVED***',
-          keyAlias: 'release_key',
-          keyPassword: '***REMOVED***',
-          signAlg: 'SHA256withECDSA',
-          profile: 'C:/Users/wuqiy/Documents/certificates/wujijizhang_release_profile.p7b',
-          certpath: 'C:/Users/wuqiy/Documents/certificates/wujijizhang_release_distribution.cer',
-        },
-      },
-    ],
+    // 签名配置不入库（含密码属敏感信息）；本地由 DevEco 自动签名回填，
+    // 或参照 README 手动配置 material 各字段
+    signingConfigs: [],
     products: [
       {
         name: 'default',
-        signingConfig: 'default',
-        targetSdkVersion: '26.0.0',
+        targetSdkVersion: '6.1.1(24)',
         compatibleSdkVersion: '5.0.2(14)',
         runtimeOS: 'HarmonyOS',
         buildOption: {
@@ -41,8 +15,8 @@
             useNormalizedOHMUrl: true,
           },
         },
-        versionCode: 1000008,
-        versionName: '2.0.0',
+        versionCode: 1000006,
+        versionName: '1.5.0',
       },
     ],
     buildModeSet: [

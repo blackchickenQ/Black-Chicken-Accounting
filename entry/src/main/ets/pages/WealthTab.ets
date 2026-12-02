@@ -1049,9 +1049,7 @@ export struct WealthTab {
   // 'asset' 资产 | 'saving' 存钱；StorageLink 便于资产明细页跳转时切回资产界面
   @Local wealthSignals: WealthSignals = WealthSignals.connect();
   @Computed get wealthMode(): string { return this.wealthSignals.mode; }
-  // 滚动联动顶部玻璃栏：0=顶部（全透明）→ 1=已滚动（毛玻璃+发丝线），主内容区 onDidScroll 驱动
-  @Local headerGlass: number = 0;
-  // 深浅色判断（玻璃栏配色分支）
+  // 深浅色判断
   @Local colorModeSignals: ColorModeSignals = ColorModeSignals.connect();
   // 主导航栈（Index 传入）：存钱目标详情经系统路由表压入
   @Param navPathStack: NavPathStack = new NavPathStack();
@@ -2624,24 +2622,6 @@ export struct WealthTab {
       .objectFit(ImageFit.Fill)
   }
 
-  // ---------- 滚动联动顶部玻璃栏：随滚动渐显的毛玻璃底与发丝线 ----------
-  // level: 0（顶部）→ 1（滚动后），56vp 滚动行程内完成透明过渡
-  headerPlateBg(level: number): string {
-    const clamped: number = Math.max(0, Math.min(1, level));
-    if (this.colorModeSignals.mode === ConfigurationConstant.ColorMode.COLOR_MODE_DARK) {
-      return 'rgba(14, 15, 21, ' + (clamped * 0.86).toFixed(3) + ')';
-    }
-    return 'rgba(241, 243, 250, ' + (clamped * 0.86).toFixed(3) + ')';
-  }
-
-  headerPlateLine(level: number): string {
-    const clamped: number = Math.max(0, Math.min(1, level));
-    if (this.colorModeSignals.mode === ConfigurationConstant.ColorMode.COLOR_MODE_DARK) {
-      return 'rgba(40, 43, 56, ' + (clamped * 0.7).toFixed(3) + ')';
-    }
-    return 'rgba(203, 209, 224, ' + (clamped * 0.7).toFixed(3) + ')';
-  }
-
   build() {
     Column() {
       // 顶部玻璃栏：初始全透明，随内容滚动渐显毛玻璃+发丝线（系统应用式透明过渡）
@@ -2726,12 +2706,6 @@ export struct WealthTab {
       .margin({ top: 10, bottom: 12 })
       }
       .width('100%')
-      .backgroundEffect({
-        // 模糊半径随滚动渐增：顶部 0（完全透明直透背景光斑）→ 40vp 毛玻璃
-        radius: this.headerGlass * 40,
-        color: this.headerPlateBg(this.headerGlass)
-      })
-      .border({ width: { bottom: 1 }, color: this.headerPlateLine(this.headerGlass) })
       .expandSafeArea([SafeAreaType.SYSTEM], [SafeAreaEdge.TOP])
 
       Scroll() {
@@ -3356,10 +3330,6 @@ export struct WealthTab {
       .layoutWeight(1)
       .scrollBar(BarState.Off)
       .edgeEffect(EdgeEffect.Spring)
-      .onDidScroll((scrollOffset: number, scrollState: ScrollState) => {
-        // 滚动联动玻璃栏：56vp 行程内完成 透明→毛玻璃 过渡
-        this.headerGlass = Math.max(0, Math.min(1, this.headerGlass + scrollOffset / 56));
-      })
     }
     .width('100%')
     .height('100%')

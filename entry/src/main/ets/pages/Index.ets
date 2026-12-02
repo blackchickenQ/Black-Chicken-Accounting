@@ -2240,42 +2240,92 @@ struct EditBillSheetContent {
   }
 }
 
-// ========== 账单筛选弹层（类型/分类/来源/金额区间/日期范围，支持跨月） ==========
+// ========== 账单筛选弹层（类型/多选分类/来源/金额区间/日期范围/关键词/地点/退款凭证，支持跨月） ==========
+// 筛选条件快照：筛选弹层点「应用」时一次性回传给 Index
+interface BillFilterSelection {
+  type: string;          // '全部' | '支出' | '收入'
+  categories: string[];  // 多选分类，空数组 = 全部
+  source: string;        // 来源账户，'全部' = 不限
+  amountMin: string;     // 金额下限（空 = 不限）
+  amountMax: string;     // 金额上限（空 = 不限）
+  dateStart: number;     // 自定义范围起点（0 = 不启用）
+  dateEnd: number;       // 自定义范围终点（0 = 不启用）
+  keyword: string;       // 账单名关键词（空 = 不限）
+  location: string;      // 消费地点（空 = 不限）
+  refundOnly: boolean;   // 只看有退款抵扣
+  voucherOnly: boolean;  // 只看有凭证图片
+}
+
+// 筛选选项芯片（单选/多选）：独立组件 + @Param 响应式传参。
+// 不能用 @Builder 按值传参实现：状态变量改变不会刷新 @Builder 内 UI，芯片高亮会「点了没反应」
+@ComponentV2
+struct FilterChip {
+  @Param label: string = '';
+  @Param selected: boolean = false;
+  @Param brandMain: string = '#4E6EF2';
+  @Event onTap: () => void = () => {};
+
+  build() {
+    Text(this.label)
+      .fontSize(13)
+      .fontWeight(this.selected ? FontWeight.Bold : FontWeight.Normal)
+      .fontColor(this.selected ? Color.White : $r('app.color.text_secondary'))
+      .padding({ left: 14, right: 14, top: 7, bottom: 7 })
+      .borderRadius(16)
+      .backgroundColor(this.selected ? this.brandMain : $r('app.color.card_bg'))
+      .border({ width: 1, color: this.selected ? this.brandMain : $r('app.color.border_color') })
+      .margin({ right: 8, bottom: 8 })
+      .onClick(() => { this.onTap(); })
+  }
+}
+
 // 构建器见 Index.BillFilterBuilder；点「应用」时经 onApply 一次性写回 Index 筛选状态
 @ComponentV2
 struct BillFilterSheetContent {
   @Param categories: string[] = [];
+  @Param locations: string[] = [];
   @Param initType: string = '全部';
-  @Param initCategory: string = '全部';
+  @Param initCategories: string[] = [];
   @Param initSource: string = '全部';
   @Param initAmountMin: string = '';
   @Param initAmountMax: string = '';
   @Param initDateStart: number = 0;
   @Param initDateEnd: number = 0;
-  @Param onApply: (type: string, category: string, source: string, amountMin: string,
-    amountMax: string, dateStart: number, dateEnd: number) => void = () => {};
+  @Param initKeyword: string = '';
+  @Param initLocation: string = '';
+  @Param initRefundOnly: boolean = false;
+  @Param initVoucherOnly: boolean = false;
+  @Param onApply: (sel: BillFilterSelection) => void = (sel: BillFilterSelection) => {};
   @Param onClose: () => void = () => {};
 
   @Local brandSignals: BrandSignals = BrandSignals.connect();
   @Computed get brandMain(): string { return this.brandSignals.main; }
 
   @Local selType: string = '全部';
-  @Local selCategory: string = '全部';
+  @Local selCategories: string[] = [];  // 多选分类，空数组 = 全部
   @Local selSource: string = '全部';
   @Local amountMin: string = '';
   @Local amountMax: string = '';
   @Local dateStart: number = 0;
   @Local dateEnd: number = 0;
+  @Local keyword: string = '';
+  @Local selLocation: string = '';  // 空 = 不限
+  @Local refundOnly: boolean = false;
+  @Local voucherOnly: boolean = false;
   @Local sourceList: string[] = [];
 
   aboutToAppear(): void {
     this.selType = this.initType;
-    this.selCategory = this.initCategory;
+    this.selCategories = [...this.initCategories];
     this.selSource = this.initSource;
     this.amountMin = this.initAmountMin;
     this.amountMax = this.initAmountMax;
     this.dateStart = this.initDateStart;
     this.dateEnd = this.initDateEnd;
+    this.keyword = this.initKeyword;
+    this.selLocation = this.initLocation;
+    this.refundOnly = this.initRefundOnly;
+    this.voucherOnly = this.initVoucherOnly;
     this.loadSources();
   }
 
@@ -2293,12 +2343,35 @@ struct BillFilterSheetContent {
 
   // 分类候选项：当前账本分类 + 兜底保留已选但不在列表中的分类
   getCategoryOptions(): string[] {
-    const options: string[] = ['全部'];
-    if (this.selCategory !== '全部' && !this.categories.includes(this.selCategory)) {
-      options.push(this.selCategory);
+    const options: string[] = [];
+    for (const c of this.selCategories) {
+      if (!this.categories.includes(c)) {
+        options.push(c);
+      }
     }
     for (const c of this.categories) {
       options.push(c);
+    }
+    return options;
+  }
+
+  // 分类多选切换：已选则移除，未选则加入；清空等价于「全部」
+  toggleCategory(c: string): void {
+    if (this.selCategories.includes(c)) {
+      this.selCategories = this.selCategories.filter((v: string): boolean => v !== c);
+    } else {
+      this.selCategories = [...this.selCategories, c];
+    }
+  }
+
+  // 地点候选项：账单中出现过的地点 + 兜底保留已选但已无账单的地点
+  getLocationOptions(): string[] {
+    const options: string[] = [];
+    if (this.selLocation !== '' && !this.locations.includes(this.selLocation)) {
+      options.push(this.selLocation);
+    }
+    for (const loc of this.locations) {
+      options.push(loc);
     }
     return options;
   }
@@ -2349,17 +2422,22 @@ struct BillFilterSheetContent {
 
   resetAll(): void {
     this.selType = '全部';
-    this.selCategory = '全部';
+    this.selCategories = [];
     this.selSource = '全部';
     this.amountMin = '';
     this.amountMax = '';
     this.dateStart = 0;
     this.dateEnd = 0;
+    this.keyword = '';
+    this.selLocation = '';
+    this.refundOnly = false;
+    this.voucherOnly = false;
   }
 
   hasAnyCondition(): boolean {
-    return this.selType !== '全部' || this.selCategory !== '全部' || this.selSource !== '全部' ||
-      this.amountMin.length > 0 || this.amountMax.length > 0 || this.rangeReady();
+    return this.selType !== '全部' || this.selCategories.length > 0 || this.selSource !== '全部' ||
+      this.amountMin.length > 0 || this.amountMax.length > 0 || this.rangeReady() ||
+      this.keyword.length > 0 || this.selLocation !== '' || this.refundOnly || this.voucherOnly;
   }
 
   @Builder
@@ -2371,34 +2449,14 @@ struct BillFilterSheetContent {
       .margin({ top: 20, bottom: 10 })
   }
 
-  @Builder
-  chip(label: string, selected: boolean, onTap: () => void) {
-    Text(label)
-      .fontSize(13)
-      .fontWeight(selected ? FontWeight.Bold : FontWeight.Normal)
-      .fontColor(selected ? Color.White : $r('app.color.text_secondary'))
-      .padding({ left: 14, right: 14, top: 7, bottom: 7 })
-      .borderRadius(16)
-      .backgroundColor(selected ? this.brandMain : $r('app.color.card_bg'))
-      .border({ width: 1, color: selected ? this.brandMain : $r('app.color.border_color') })
-      .margin({ right: 8, bottom: 8 })
-      .onClick(() => { onTap(); })
-  }
-
   build() {
     Column() {
-      // 标题行
+      // 标题行（关闭用系统关闭按钮 showClose，避免出现两个叉号）
       Row() {
         Text('筛选账单')
           .fontSize(20)
           .fontWeight(FontWeight.Bold)
           .fontColor($r('app.color.text_primary'))
-        Blank()
-        SymbolGlyph($r('sys.symbol.xmark_circle_fill'))
-          .fontSize(22)
-          .fontColor([$r('app.color.text_secondary')])
-          .opacity(0.6)
-          .onClick(() => { this.onClose(); })
       }
       .width('100%')
       .margin({ top: 20, bottom: 4 })
@@ -2408,17 +2466,23 @@ struct BillFilterSheetContent {
           // 类型
           this.sectionLabel('类型')
           Flex({ wrap: FlexWrap.Wrap }) {
-            this.chip('全部', this.selType === '全部', () => { this.selType = '全部'; })
-            this.chip('支出', this.selType === '支出', () => { this.selType = '支出'; })
-            this.chip('收入', this.selType === '收入', () => { this.selType = '收入'; })
+            FilterChip({ label: '全部', selected: this.selType === '全部', brandMain: this.brandMain,
+              onTap: () => { this.selType = '全部'; } })
+            FilterChip({ label: '支出', selected: this.selType === '支出', brandMain: this.brandMain,
+              onTap: () => { this.selType = '支出'; } })
+            FilterChip({ label: '收入', selected: this.selType === '收入', brandMain: this.brandMain,
+              onTap: () => { this.selType = '收入'; } })
           }
           .width('100%')
 
-          // 分类
+          // 分类（多选，可同时勾选多个）
           this.sectionLabel('分类')
           Flex({ wrap: FlexWrap.Wrap }) {
+            FilterChip({ label: '全部', selected: this.selCategories.length === 0, brandMain: this.brandMain,
+              onTap: () => { this.selCategories = []; } })
             ForEach(this.getCategoryOptions(), (c: string) => {
-              this.chip(c, this.selCategory === c, () => { this.selCategory = c; })
+              FilterChip({ label: c, selected: this.selCategories.includes(c), brandMain: this.brandMain,
+                onTap: () => { this.toggleCategory(c); } })
             }, (c: string) => c)
           }
           .width('100%')
@@ -2427,10 +2491,54 @@ struct BillFilterSheetContent {
           this.sectionLabel('来源账户')
           Flex({ wrap: FlexWrap.Wrap }) {
             ForEach(this.getSourceOptions(), (s: string) => {
-              this.chip(s, this.selSource === s, () => { this.selSource = s; })
+              FilterChip({ label: s, selected: this.selSource === s, brandMain: this.brandMain,
+                onTap: () => { this.selSource = s; } })
             }, (s: string) => s)
           }
           .width('100%')
+
+          // 关键词（账单名称模糊匹配）
+          this.sectionLabel('关键词')
+          Row() {
+            SymbolGlyph($r('sys.symbol.magnifyingglass'))
+              .fontSize(16)
+              .fontColor([$r('app.color.text_secondary')])
+            TextInput({ placeholder: '搜索账单名称', text: this.keyword })
+              .layoutWeight(1)
+              .height(40)
+              .fontSize(14)
+              .backgroundColor(Color.Transparent)
+              .padding({ left: 8, right: 8 })
+              .onChange((v: string) => { this.keyword = v; })
+            if (this.keyword.length > 0) {
+              SymbolGlyph($r('sys.symbol.xmark_circle_fill'))
+                .fontSize(16)
+                .fontColor([$r('app.color.text_secondary')])
+                .opacity(0.6)
+                .onClick(() => { this.keyword = ''; })
+            }
+          }
+          .width('100%')
+          .height(44)
+          .borderRadius(12)
+          .backgroundColor($r('app.color.card_bg'))
+          .border({ width: 1, color: $r('app.color.border_color') })
+          .padding({ left: 12, right: 12 })
+          .alignItems(VerticalAlign.Center)
+
+          // 消费地点（账单中记录过地点时展示）
+          if (this.getLocationOptions().length > 0) {
+            this.sectionLabel('消费地点')
+            Flex({ wrap: FlexWrap.Wrap }) {
+              FilterChip({ label: '不限', selected: this.selLocation === '', brandMain: this.brandMain,
+                onTap: () => { this.selLocation = ''; } })
+              ForEach(this.getLocationOptions(), (loc: string) => {
+                FilterChip({ label: loc, selected: this.selLocation === loc, brandMain: this.brandMain,
+                  onTap: () => { this.selLocation = loc; } })
+              }, (loc: string) => loc)
+            }
+            .width('100%')
+          }
 
           // 金额区间
           this.sectionLabel('金额区间')
@@ -2499,6 +2607,17 @@ struct BillFilterSheetContent {
           }
           .width('100%')
           .alignItems(VerticalAlign.Center)
+
+          // 其他条件：只看有退款 / 只看有凭证
+          this.sectionLabel('其他条件')
+          Row({ space: 8 }) {
+            FilterChip({ label: '有退款', selected: this.refundOnly, brandMain: this.brandMain,
+              onTap: () => { this.refundOnly = !this.refundOnly; } })
+            FilterChip({ label: '有凭证图片', selected: this.voucherOnly, brandMain: this.brandMain,
+              onTap: () => { this.voucherOnly = !this.voucherOnly; } })
+          }
+          .width('100%')
+          .alignItems(VerticalAlign.Center)
         }
         .alignItems(HorizontalAlign.Start)
         .width('100%')
@@ -2529,8 +2648,19 @@ struct BillFilterSheetContent {
           .height(44)
           .layoutWeight(1)
           .onClick(() => {
-            this.onApply(this.selType, this.selCategory, this.selSource, this.amountMin,
-              this.amountMax, this.dateStart, this.dateEnd);
+            this.onApply({
+              type: this.selType,
+              categories: this.selCategories,
+              source: this.selSource,
+              amountMin: this.amountMin,
+              amountMax: this.amountMax,
+              dateStart: this.dateStart,
+              dateEnd: this.dateEnd,
+              keyword: this.keyword,
+              location: this.selLocation,
+              refundOnly: this.refundOnly,
+              voucherOnly: this.voucherOnly
+            });
             this.onClose();
           })
       }
@@ -4659,7 +4789,7 @@ struct Index {
   @State firstLoadDone: boolean = false;  // 首屏账单数据加载完成（未完成时列表区显示骨架屏）
   @State budget: number = 0;
   @State hasBudget: boolean = false;
-  @State billFilterCategory: string = '全部';
+  @State billFilterCategories: string[] = [];  // 筛选的分类（多选，空数组 = 全部）
   @State billSummaryMode: 'expense' | 'income' = 'expense';
   @State billViewMode: string = 'list';  // 账单页视图：'list' 列表 | 'calendar' 日历
   @State billSummaryPinned: boolean = true;  // 账单页汇总卡固定开关（true=常驻顶部，false=随账单滚动）
@@ -4722,6 +4852,10 @@ struct Index {
   @State billFilterAmountMax: string = '';      // 金额区间上限（空 = 不限）
   @State billFilterDateStart: number = 0;       // 自定义范围起点（当日零点，0 = 不启用）
   @State billFilterDateEnd: number = 0;         // 自定义范围终点（当日零点，含当日，0 = 不启用）
+  @State billFilterKeyword: string = '';        // 账单名关键词（空 = 不限，模糊匹配）
+  @State billFilterLocation: string = '';       // 消费地点，空 = 不限
+  @State billFilterRefundOnly: boolean = false; // 只看有退款抵扣的账单
+  @State billFilterVoucherOnly: boolean = false;// 只看有凭证图片的账单
   @State showBillFilterSheet: boolean = false;  // 筛选面板显隐
   @State pressedBillId: number = -1;
   @State pressedFunc: string = '';
@@ -4739,11 +4873,9 @@ struct Index {
   // ---------- 账单列表卡片弹性间距（滚动时间距伸缩，松手回弹） ----------
   @State billGapStretch: number = 0;
   private billListCenterIdx: number = 0;
-  // ---------- 滚动联动顶部玻璃栏（系统应用式透明过渡） ----------
-  // 0=顶部（全透明）→ 1=已滚动（毛玻璃+发丝线），由各 Tab 内容区 onDidScroll 驱动
-  @State statsHeaderGlass: number = 0;
-  @State billsHeaderGlass: number = 0;
-  @State profileHeaderGlass: number = 0;
+  private billListScroller: Scroller = new Scroller();
+  private statsScrollScroller: Scroller = new Scroller();
+  private profileScrollScroller: Scroller = new Scroller();
   // 账本切换半模态弹层显隐
   @State showLedgerSheet: boolean = false;
   // 记一笔半模态弹层显隐（搜索已迁移至全屏搜索页 SearchPage）
@@ -6239,9 +6371,9 @@ struct Index {
     });
     hapticTick();
     this.saveCurrentLedgerId();
-    if (this.billFilterCategory !== '全部' &&
-      this.getCurrentLedgerCategories().indexOf(this.billFilterCategory) === -1) {
-      this.billFilterCategory = '全部';
+    if (this.billFilterCategories.length > 0) {
+      const cats: string[] = this.getCurrentLedgerCategories();
+      this.billFilterCategories = this.billFilterCategories.filter((c: string): boolean => cats.indexOf(c) !== -1);
     }
     this.updateLedgerBills();
     this.loadBudget();
@@ -6552,24 +6684,6 @@ struct Index {
         this.fontFadeOut = false;
       });
     }, 130);
-  }
-
-  // ---------- 滚动联动顶部玻璃栏：随滚动渐显的毛玻璃底与发丝线 ----------
-  // level: 0（顶部）→ 1（滚动后），56vp 滚动行程内完成透明过渡
-  headerPlateBg(level: number): string {
-    const clamped: number = Math.max(0, Math.min(1, level));
-    if (this.currentColorMode === ConfigurationConstant.ColorMode.COLOR_MODE_DARK) {
-      return 'rgba(14, 15, 21, ' + (clamped * 0.86).toFixed(3) + ')';
-    }
-    return 'rgba(241, 243, 250, ' + (clamped * 0.86).toFixed(3) + ')';
-  }
-
-  headerPlateLine(level: number): string {
-    const clamped: number = Math.max(0, Math.min(1, level));
-    if (this.currentColorMode === ConfigurationConstant.ColorMode.COLOR_MODE_DARK) {
-      return 'rgba(40, 43, 56, ' + (clamped * 0.7).toFixed(3) + ')';
-    }
-    return 'rgba(203, 209, 224, ' + (clamped * 0.7).toFixed(3) + ')';
   }
 
   // ---------- 摇一摇快捷记账 ----------
@@ -7070,9 +7184,23 @@ struct Index {
 
   // 账单筛选是否有生效中的条件（筛选按钮高亮标记）
   hasActiveBillFilters(): boolean {
-    return this.billFilterType !== '全部' || this.billFilterCategory !== '全部' ||
+    return this.billFilterType !== '全部' || this.billFilterCategories.length > 0 ||
       this.billFilterSource !== '全部' || this.billFilterAmountMin.length > 0 ||
-      this.billFilterAmountMax.length > 0 || this.billFilterRangeActive();
+      this.billFilterAmountMax.length > 0 || this.billFilterRangeActive() ||
+      this.billFilterKeyword.length > 0 || this.billFilterLocation !== '' ||
+      this.billFilterRefundOnly || this.billFilterVoucherOnly;
+  }
+
+  // 账单页：消费地点候选列表（当前账本中去重、非空的地点）
+  getDistinctBillLocations(): string[] {
+    const set: string[] = [];
+    this.bills.forEach((b: BillItem) => {
+      const loc: string = b.locationName ?? '';
+      if (loc.length > 0 && set.indexOf(loc) === -1) {
+        set.push(loc);
+      }
+    });
+    return set;
   }
 
   // 账单页标题文案：自定义范围生效时显示起止短格式
@@ -7106,9 +7234,9 @@ struct Index {
       filtered = filtered.filter(item => item.type === this.billFilterType);
     }
 
-    // 按分类筛选
-    if (this.billFilterCategory !== '全部') {
-      filtered = filtered.filter(item => item.category === this.billFilterCategory);
+    // 按分类筛选（多选，空数组 = 不限）
+    if (this.billFilterCategories.length > 0) {
+      filtered = filtered.filter(item => this.billFilterCategories.indexOf(item.category) !== -1);
     }
 
     // 按来源账户筛选
@@ -7124,6 +7252,26 @@ struct Index {
     }
     if (this.billFilterAmountMax.length > 0 && !isNaN(maxAmount)) {
       filtered = filtered.filter(item => item.amount <= maxAmount);
+    }
+
+    // 按账单名关键词筛选（模糊匹配）
+    if (this.billFilterKeyword.length > 0) {
+      filtered = filtered.filter(item => item.name.includes(this.billFilterKeyword));
+    }
+
+    // 按消费地点筛选
+    if (this.billFilterLocation !== '') {
+      filtered = filtered.filter(item => (item.locationName ?? '') === this.billFilterLocation);
+    }
+
+    // 只看有退款抵扣的账单
+    if (this.billFilterRefundOnly) {
+      filtered = filtered.filter(item => (item.refundAmount ?? 0) > 0);
+    }
+
+    // 只看有凭证图片的账单
+    if (this.billFilterVoucherOnly) {
+      filtered = filtered.filter(item => item.photoUris !== undefined && item.photoUris.length > 0);
     }
 
     // ✅ 按标签筛选
@@ -9900,9 +10048,9 @@ struct Index {
       this.lastLedgerRefreshFlag = ledgerRefreshFlag;
       console.info('📌 检测到账本变更，刷新账本数据');
       this.loadLedgerState().then(() => {
-        if (this.billFilterCategory !== '全部' &&
-          this.getCurrentLedgerCategories().indexOf(this.billFilterCategory) === -1) {
-          this.billFilterCategory = '全部';
+        if (this.billFilterCategories.length > 0) {
+          const cats: string[] = this.getCurrentLedgerCategories();
+          this.billFilterCategories = this.billFilterCategories.filter((c: string): boolean => cats.indexOf(c) !== -1);
         }
         this.updateLedgerBills();
         this.loadBudget();
@@ -10108,26 +10256,35 @@ struct Index {
     })
   }
 
-  // ---------- 账单筛选半模态弹层（类型/分类/来源/金额区间/日期范围） ----------
+  // ---------- 账单筛选半模态弹层（类型/多选分类/来源/金额区间/日期范围/关键词/地点/退款凭证） ----------
   @Builder
   BillFilterBuilder() {
     BillFilterSheetContent({
       categories: this.getCurrentLedgerCategories(),
+      locations: this.getDistinctBillLocations(),
       initType: this.billFilterType,
-      initCategory: this.billFilterCategory,
+      initCategories: this.billFilterCategories,
       initSource: this.billFilterSource,
       initAmountMin: this.billFilterAmountMin,
       initAmountMax: this.billFilterAmountMax,
       initDateStart: this.billFilterDateStart,
       initDateEnd: this.billFilterDateEnd,
-      onApply: (type: string, category: string, source: string, amountMin: string, amountMax: string, dateStart: number, dateEnd: number) => {
-        this.billFilterType = type;
-        this.billFilterCategory = category;
-        this.billFilterSource = source;
-        this.billFilterAmountMin = amountMin;
-        this.billFilterAmountMax = amountMax;
-        this.billFilterDateStart = dateStart;
-        this.billFilterDateEnd = dateEnd;
+      initKeyword: this.billFilterKeyword,
+      initLocation: this.billFilterLocation,
+      initRefundOnly: this.billFilterRefundOnly,
+      initVoucherOnly: this.billFilterVoucherOnly,
+      onApply: (sel: BillFilterSelection) => {
+        this.billFilterType = sel.type;
+        this.billFilterCategories = sel.categories;
+        this.billFilterSource = sel.source;
+        this.billFilterAmountMin = sel.amountMin;
+        this.billFilterAmountMax = sel.amountMax;
+        this.billFilterDateStart = sel.dateStart;
+        this.billFilterDateEnd = sel.dateEnd;
+        this.billFilterKeyword = sel.keyword;
+        this.billFilterLocation = sel.location;
+        this.billFilterRefundOnly = sel.refundOnly;
+        this.billFilterVoucherOnly = sel.voucherOnly;
         hapticTick();
       },
       onClose: () => {
@@ -11055,17 +11212,12 @@ struct Index {
             .margin({ bottom: 12 })
             }
             .width('100%')
-            .backgroundEffect({
-              // 模糊半径随滚动渐增：顶部 0（完全透明直透背景光斑）→ 40vp 毛玻璃
-              radius: this.statsHeaderGlass * 40,
-              color: this.headerPlateBg(this.statsHeaderGlass)
-            })
-            .border({ width: { bottom: 1 }, color: this.headerPlateLine(this.statsHeaderGlass) })
             .expandSafeArea([SafeAreaType.SYSTEM], [SafeAreaEdge.TOP])
 
 
 
-            Scroll() {
+
+            Scroll(this.statsScrollScroller) {
               Column() {
                 // 收支统计卡
                 Column() {
@@ -11352,10 +11504,6 @@ struct Index {
             .layoutWeight(1)
             .scrollBar(BarState.Off)
             .edgeEffect(EdgeEffect.Spring)
-            .onDidScroll((scrollOffset: number, scrollState: ScrollState) => {
-              // 滚动联动玻璃栏：56vp 行程内完成 透明→毛玻璃 过渡
-              this.statsHeaderGlass = Math.max(0, Math.min(1, this.statsHeaderGlass + scrollOffset / 56));
-            })
           }
           .width('100%')
           .height('100%')
@@ -11444,12 +11592,6 @@ struct Index {
             .margin({ top: 10, bottom: 12 })
             }
             .width('100%')
-            .backgroundEffect({
-              // 模糊半径随滚动渐增：顶部 0（完全透明直透背景光斑）→ 40vp 毛玻璃
-              radius: this.billsHeaderGlass * 40,
-              color: this.headerPlateBg(this.billsHeaderGlass)
-            })
-            .border({ width: { bottom: 1 }, color: this.headerPlateLine(this.billsHeaderGlass) })
             .expandSafeArea([SafeAreaType.SYSTEM], [SafeAreaEdge.TOP])
 
             if (this.billViewMode === 'list') {
@@ -11480,7 +11622,8 @@ struct Index {
               .margin({ right: 8 })
               .onClick(() => { this.showBillFilterSheet = true; })
               .bindSheet($$this.showBillFilterSheet, this.BillFilterBuilder(), {
-                detents: [SheetSize.MEDIUM, SheetSize.LARGE]
+                detents: [SheetSize.MEDIUM, SheetSize.LARGE],
+                showClose: true
               })
 
               Blank()
@@ -11595,11 +11738,11 @@ struct Index {
               .translate({ x: this.billContentShiftX })
               .opacity(this.billContentAlpha)
             } else if (this.getBillDayGroups().length === 0) {
-              // 本月无账单：空状态引导
+              // 本月无账单：空状态引导（有筛选条件时提示调整筛选）
               Column() {
                 EmptyState({
-                  emptyTitle: '本月暂无账单',
-                  emptySubtitle: '点击下方 + 记一笔吧',
+                  emptyTitle: this.hasActiveBillFilters() ? '没有符合条件的账单' : '本月暂无账单',
+                  emptySubtitle: this.hasActiveBillFilters() ? '试试调整或重置筛选条件' : '点击下方 + 记一笔吧',
                   iconTint: this.brandMain
                 })
               }
@@ -11609,7 +11752,7 @@ struct Index {
               .translate({ x: this.billContentShiftX })
               .opacity(this.billContentAlpha)
             } else {
-            List() {
+            List({ scroller: this.billListScroller }) {
               // 未固定时：汇总卡作为列表第一项，下滑即滚走，账单可视面积更大
               if (!this.billSummaryPinned) {
                 ListItem() {
@@ -11737,7 +11880,9 @@ struct Index {
                 }
                 .transition(this.itemTransitionEffect)
               }, (group: DayBillGroup) => group.date.toString() + '_' + this.refreshKey + '_' +
-                this.billFilterCategory + '_' + this.billFilterTag)
+                this.billFilterCategories.join(',') + '_' + this.billFilterTag + '_' +
+                this.billFilterKeyword + '_' + this.billFilterLocation + '_' +
+                (this.billFilterRefundOnly ? '1' : '0') + (this.billFilterVoucherOnly ? '1' : '0'))
 
               // 尾部占位：滚动尽头末卡完全露出悬浮页签栏上方（栏体贴底后视区更深）
               ListItem() {
@@ -11762,8 +11907,6 @@ struct Index {
               // 滚动速度越大间距拉伸越明显，限制最大幅度
               const target: number = Math.max(-6, Math.min(6, scrollOffset * 0.45));
               this.billGapStretch = this.billGapStretch * 0.5 + target * 0.5;
-              // 滚动联动玻璃栏：56vp 行程内完成 透明→毛玻璃 过渡
-              this.billsHeaderGlass = Math.max(0, Math.min(1, this.billsHeaderGlass + scrollOffset / 56));
             })
             .onScrollStop(() => {
               // 停止滚动时间距弹回原状
@@ -11848,16 +11991,10 @@ struct Index {
             .margin({ top: 10, bottom: 8 })
             }
             .width('100%')
-            .backgroundEffect({
-              // 模糊半径随滚动渐增：顶部 0（完全透明直透背景光斑）→ 40vp 毛玻璃
-              radius: this.profileHeaderGlass * 40,
-              color: this.headerPlateBg(this.profileHeaderGlass)
-            })
-            .border({ width: { bottom: 1 }, color: this.headerPlateLine(this.profileHeaderGlass) })
             .expandSafeArea([SafeAreaType.SYSTEM], [SafeAreaEdge.TOP])
 
             // 可滚动内容
-            Scroll() {
+            Scroll(this.profileScrollScroller) {
               Column() {
                 // ===== 1. 用户信息区 =====
                 Row() {
@@ -12634,10 +12771,6 @@ struct Index {
             .layoutWeight(1)
             .scrollBar(BarState.Off)
             .edgeEffect(EdgeEffect.Spring)
-            .onDidScroll((scrollOffset: number, scrollState: ScrollState) => {
-              // 滚动联动玻璃栏：56vp 行程内完成 透明→毛玻璃 过渡
-              this.profileHeaderGlass = Math.max(0, Math.min(1, this.profileHeaderGlass + scrollOffset / 56));
-            })
           }
           .width('100%')
           .height('100%')

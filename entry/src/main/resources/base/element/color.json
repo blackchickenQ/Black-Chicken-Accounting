@@ -1,0 +1,106 @@
+{
+  "color": [
+    {
+      "name": "bg_main",
+      "value": "#F1F3FA"
+    },
+    {
+      "name": "card_bg",
+      "value": "#FFFFFF"
+    },
+    {
+      "name": "text_primary",
+      "value": "#1A1C2B"
+    },
+    {
+      "name": "text_secondary",
+      "value": "#5F6779"
+    },
+    {
+      "name": "text_white",
+      "value": "#FFFFFF"
+    },
+    {
+      "name": "brand_blue",
+      "value": "#4E6EF2"
+    },
+    {
+      "name": "brand_blue_light",
+      "value": "#7B93FF"
+    },
+    {
+      "name": "brand_blue_deep",
+      "value": "#3A55E0"
+    },
+    {
+      "name": "brand_blue_tint",
+      "value": "#EEF1FE"
+    },
+    {
+      "name": "expense_red",
+      "value": "#FF5C5C"
+    },
+    {
+      "name": "income_gold",
+      "value": "#F5A623"
+    },
+    {
+      "name": "border_color",
+      "value": "#E9ECF5"
+    },
+    {
+      "name": "expense_tag_bg",
+      "value": "#FFEDEF"
+    },
+    {
+      "name": "income_tag_bg",
+      "value": "#FFF6E0"
+    },
+    {
+      "name": "expense_tag_text",
+      "value": "#E14B4B"
+    },
+    {
+      "name": "income_tag_text",
+      "value": "#F57F17"
+    },
+    {
+      "name": "category_btn_bg",
+      "value": "#EDF1FB"
+    },
+    {
+      "name": "stat_text_color",
+      "value": "#333333"
+    },
+    {
+      "name": "stat_text_light",
+      "value": "#555555"
+    },
+    {
+      "name": "start_window_background",
+      "value": "#FFFFFF"
+    },
+    {
+      "name": "status_bar_bg",
+      "value": "#F1F3FA"
+    },
+    { "name": "calendar_bg", "value": "#FFFFFF" },
+    { "name": "calendar_text", "value": "#252a34" },
+    { "name": "calendar_week_text", "value": "#99182431" },
+    { "name": "calendar_other_text", "value": "#33182431" },
+    { "name": "calendar_today_bg", "value": "#4E6EF2" },
+    { "name": "calendar_today_text", "value": "#FFFFFF" },
+    { "name": "calendar_selected_bg", "value": "#1A4E6EF2" },
+    { "name": "budget_orange", "value": "#FF9500" },
+    { "name": "success_green", "value": "#34C759" },
+    { "name": "mask_bg", "value": "#00000000" },
+    { "name": "chart_grid", "value": "#EEF0F4" },
+    { "name": "chart_text", "value": "#666666" },
+    { "name": "chart_text_light", "value": "#6B7280" },
+    { "name": "shadow_color", "value": "#1C3A55E0" },
+    { "name": "glass_bg", "value": "#D9F1F3FA" },
+    { "name": "ink_line", "value": "#1A1C2B" },
+    { "name": "ink_shadow", "value": "#2E1A1C2B" },
+    { "name": "skeleton_track", "value": "#E7EAF3" }
+  ]
+}

@@ -1,0 +1,53 @@
+{
+  app: {
+    // 签名配置不入库（含密码属敏感信息）；本地由 DevEco 自动签名回填，
+    // 或参照 README 手动配置 material 各字段
+    signingConfigs: [],
+    products: [
+      {
+        name: 'default',
+        targetSdkVersion: '26.0.0',
+        compatibleSdkVersion: '5.0.2(14)',
+        runtimeOS: 'HarmonyOS',
+        buildOption: {
+          strictMode: {
+            caseSensitiveCheck: true,
+            useNormalizedOHMUrl: true,
+          },
+        },
+        versionCode: 1000007,
+        versionName: '1.6.0',
+      },
+    ],
+    buildModeSet: [
+      {
+        name: 'debug',
+      },
+      {
+        name: 'release',
+      },
+    ],
+  },
+  modules: [
+    {
+      name: 'entry',
+      srcPath: './entry',
+      targets: [
+        {
+          name: 'default',
+          applyToProducts: [
+            'default',
+          ],
+        },
+      ],
+    },
+    {
+      name: 'base_calendar',
+      srcPath: './entry/libs/base_calendar',
+    },
+    {
+      name: 'base_apis',
+      srcPath: './entry/libs/base_apis',
+    },
+  ],
+}

@@ -5,6 +5,8 @@ import { BillItem, RecycleBillItem, getCategoryColor, AnimationConfig } from './
 import { deleteBillPhotos } from '../common/BillPhotos';
 import { MotionCurves } from '../common/Motion';
 import { BrandSignals, DeviceSignals } from '../common/V2Signals';
+import { applyBalance } from '../common/CampusFlows';
+import { commitStrings } from '../common/LedgerPosting';
 
 const RECYCLE_KEY: string = 'recycle_bills';
 const RETENTION_DAYS: number = 30;
@@ -27,6 +29,20 @@ struct RecycleBinPage {
   @Computed get statusBarVp(): number { return this.devSignals.statusBarVp; }
   @Computed get navBarVp(): number { return this.devSignals.navBarVp; }
   @Local recycleItems: RecycleBillItem[] = [];
+  @Local saving: boolean = false;
+
+  private async runMutation(action: () => Promise<void>): Promise<void> {
+    if (this.saving) return;
+    this.saving = true;
+    try {
+      await action();
+    } catch (error) {
+      console.error('更新回收站失败', error);
+      this.getUIContext().getPromptAction().showToast({ message: '操作失败，请重试', duration: 1500 });
+    } finally {
+      this.saving = false;
+    }
+  }
   @Local pressedChipKey: string = '';
 
   aboutToAppear() {
@@ -46,6 +62,7 @@ struct RecycleBinPage {
       const now = Date.now();
       const valid = items.filter((it: RecycleBillItem) => now - it.deletedAt < RETENTION_DAYS * DAY_MS);
       if (valid.length !== items.length) {
+        await this.saveRecycleItems(valid);
         // 过期条目被清理时，同步删除其小票图片文件
         items.filter((it: RecycleBillItem) => now - it.deletedAt >= RETENTION_DAYS * DAY_MS)
           .forEach((it: RecycleBillItem) => {
@@ -53,8 +70,6 @@ struct RecycleBinPage {
               deleteBillPhotos(it.bill.photoUris);
             }
           });
-        await prefs.put(RECYCLE_KEY, JSON.stringify(valid));
-        await prefs.flush();
       }
       this.recycleItems = valid;
     } catch (e) {
@@ -73,28 +88,6 @@ struct RecycleBinPage {
     return left > 0 ? left : 0;
   }
 
-  async applyAssetOnRestore(bill: BillItem): Promise<void> {
-    try {
-      const prefs = await this.getPrefs();
-      const data = await prefs.get('asset_categories', '[]') as string;
-      const list = JSON.parse(data) as AssetCategory[];
-      let item = list.find((i: AssetCategory) => i.name === bill.source);
-      if (!item) {
-        const created: AssetCategory = { name: bill.source, amount: 0 };
-        list.push(created);
-        item = created;
-      }
-      item.amount += bill.type === '收入' ? bill.amount : -bill.amount;
-      if (item.amount < 0) {
-        item.amount = 0;
-      }
-      await prefs.put('asset_categories', JSON.stringify(list));
-      await prefs.flush();
-    } catch (e) {
-      console.error('恢复资产余额失败: ' + JSON.stringify(e));
-    }
-  }
-
   async saveRecycleItems(items: RecycleBillItem[]): Promise<void> {
     const prefs = await this.getPrefs();
     await prefs.put(RECYCLE_KEY, JSON.stringify(items));
@@ -102,26 +95,41 @@ struct RecycleBinPage {
   }
 
   async restoreBill(item: RecycleBillItem): Promise<void> {
-    try {
-      const prefs = await this.getPrefs();
-      const billsData = await prefs.get('bills_key', '[]') as string;
-      const bills = JSON.parse(billsData) as BillItem[];
-      bills.push(item.bill);
-      await prefs.put('bills_key', JSON.stringify(bills));
-
-      const rest = this.recycleItems.filter((it: RecycleBillItem) => it.bill.id !== item.bill.id);
-      await this.saveRecycleItems(rest);
-      animateTo({ curve: AnimationConfig.SPRING }, () => {
-        this.recycleItems = rest;
-      });
-
-      await this.applyAssetOnRestore(item.bill);
-      AppStorage.setOrCreate('shouldRefreshBills', Date.now());
-      this.getUIContext().getPromptAction().showToast({ message: '账单已恢复', duration: 1500 });
-    } catch (e) {
-      console.error('恢复账单失败: ' + JSON.stringify(e));
-      this.getUIContext().getPromptAction().showToast({ message: '恢复失败', duration: 1500 });
+    const prefs = await this.getPrefs();
+    const billsData = prefs.getSync('bills_key', '[]') as string;
+    const bills = JSON.parse(billsData) as BillItem[];
+    if (bills.some((bill: BillItem) => bill.id === item.bill.id)) {
+      this.getUIContext().getPromptAction().showToast({ message: '该账单编号已存在，请先核对账单', duration: 2000 });
+      return;
     }
+    const recycleData = prefs.getSync(RECYCLE_KEY, '[]') as string;
+    const items = JSON.parse(recycleData) as RecycleBillItem[];
+    const index = items.findIndex((entry: RecycleBillItem) =>
+      entry.bill.id === item.bill.id && entry.deletedAt === item.deletedAt);
+    if (index === -1) {
+      this.recycleItems = items;
+      return;
+    }
+    const bill = items.splice(index, 1)[0].bill;
+    const assetData = prefs.getSync('asset_categories', '[]') as string;
+    const accounts = JSON.parse(assetData) as AssetCategory[];
+    applyBalance(accounts, bill, 1);
+    bills.push(bill);
+    try {
+      await commitStrings(prefs, [
+        { key: 'bills_key', value: JSON.stringify(bills) },
+        { key: RECYCLE_KEY, value: JSON.stringify(items) },
+        { key: 'asset_categories', value: JSON.stringify(accounts) }
+      ]);
+    } catch (error) {
+      this.getUIContext().getPromptAction().showToast({ message: '未能恢复，请重试' });
+      return;
+    }
+    AppStorage.setOrCreate('shouldRefreshBills', Date.now());
+    this.getUIContext().animateTo({ curve: MotionCurves.SOFT }, () => {
+      this.recycleItems = items;
+    });
+    this.getUIContext().getPromptAction().showToast({ message: '账单已恢复', duration: 1500 });
   }
 
   async permanentDelete(item: RecycleBillItem): Promise<void> {
@@ -137,11 +145,11 @@ struct RecycleBinPage {
       return;
     }
     const rest = this.recycleItems.filter((it: RecycleBillItem) => it.bill.id !== item.bill.id);
-    // 彻底删除时同步删除其小票图片文件
+    await this.saveRecycleItems(rest);
+    // 回收站写入成功后再清理凭证。
     if (item.bill.photoUris && item.bill.photoUris.length > 0) {
       deleteBillPhotos(item.bill.photoUris);
     }
-    await this.saveRecycleItems(rest);
     animateTo({ curve: AnimationConfig.SPRING }, () => {
       this.recycleItems = rest;
     });
@@ -165,13 +173,13 @@ struct RecycleBinPage {
     if (result.index !== 1) {
       return;
     }
+    await this.saveRecycleItems([]);
     // 清空时同步删除所有小票图片文件
     this.recycleItems.forEach((it: RecycleBillItem) => {
       if (it.bill.photoUris && it.bill.photoUris.length > 0) {
         deleteBillPhotos(it.bill.photoUris);
       }
     });
-    await this.saveRecycleItems([]);
     animateTo({ curve: AnimationConfig.SPRING }, () => {
       this.recycleItems = [];
     });
@@ -187,6 +195,7 @@ struct RecycleBinPage {
           .fontSize(24)
           .fontWeight(FontWeight.Bold)
           .fontColor([$r('app.color.text_primary')])
+          .accessibilityText('返回')
           .scale({ x: this.pressedChipKey === 'back' ? 0.8 : 1, y: this.pressedChipKey === 'back' ? 0.8 : 1 })
           .animation({ curve: MotionCurves.PRESS })
           .onTouch((event: TouchEvent) => {
@@ -221,7 +230,7 @@ struct RecycleBinPage {
               }
             })
             .onClick(() => {
-              this.clearAll();
+              this.runMutation(() => this.clearAll());
             })
         } else {
           Blank()
@@ -260,8 +269,8 @@ struct RecycleBinPage {
         .justifyContent(FlexAlign.Center)
         .width('100%')
         .transition(TransitionEffect.OPACITY
-          .combine(TransitionEffect.scale({ x: 0.9, y: 0.9 }))
-          .animation({ curve: AnimationConfig.SPRING_SOFT }))
+          .animation({ curve: AnimationConfig.SPRING_SOFT })
+          .combine(TransitionEffect.scale({ x: 0.9, y: 0.9 })))
       } else {
         List() {
           ForEach(this.recycleItems, (item: RecycleBillItem, index: number) => {
@@ -329,16 +338,14 @@ struct RecycleBinPage {
                       }
                     })
                     .onClick(() => {
-                      this.restoreBill(item);
+                      this.runMutation(() => this.restoreBill(item));
                     })
 
-                  Image($r('sys.media.ohos_ic_public_remove'))
-                    .width(20)
-                    .height(20)
-                    .fillColor($r('app.color.expense_red'))
+                  SymbolGlyph($r('sys.symbol.trash')).fontSize(20).fontColor([$r('app.color.expense_red')])
+                    .accessibilityText('删除')
                     .margin({ left: 16 })
                     .onClick(() => {
-                      this.permanentDelete(item);
+                      this.runMutation(() => this.permanentDelete(item));
                     })
                 }
                 .width('100%')
@@ -352,8 +359,8 @@ struct RecycleBinPage {
               .margin({ bottom: 8 })
               .shadow({ radius: 6, color: $r('app.color.shadow_color'), offsetX: 0, offsetY: 2 })
               .transition(TransitionEffect.OPACITY
-                .combine(TransitionEffect.scale({ x: 0.9, y: 0.9 }))
-                .animation({ curve: AnimationConfig.SPRING }))
+                .animation({ curve: AnimationConfig.SPRING })
+                .combine(TransitionEffect.scale({ x: 0.9, y: 0.9 })))
               .scale({ x: this.pressedChipKey === 'item_' + index ? 0.96 : 1, y: this.pressedChipKey === 'item_' + index ? 0.96 : 1 })
               .animation({ curve: MotionCurves.PRESS })
               .onTouch((event: TouchEvent) => {

@@ -3,6 +3,7 @@ import { window, display } from '@kit.ArkUI';
 import { BusinessError } from '@kit.BasicServicesKit';
 import { isPinSet } from '../common/PrivacyLock';
 import { DeviceSignals } from '../common/V2Signals';
+import { EarningSchedule } from '../common/EarningSchedule';
 
 
 export default class EntryAbility extends UIAbility {
@@ -12,6 +13,8 @@ export default class EntryAbility extends UIAbility {
     const widthVp = widthPx / density;
     const isWide = widthVp >= 840;
     AppStorage.setOrCreate('isWideScreen', isWide);
+    // 首页两侧各 16vp，卡片内边距各 8vp，六个快捷入口至少各留 48vp。
+    AppStorage.setOrCreate('fitsSixActions', widthVp >= 2 * (16 + 8) + 6 * 48);
     // V2 双写（AppStorageV2 桥接层，供已迁移 @ComponentV2 组件订阅）
     DeviceSignals.connect().isWideScreen = isWide;
     console.info('📐 宽屏断点检测: widthPx=' + widthPx + ', density=' + density
@@ -36,10 +39,11 @@ export default class EntryAbility extends UIAbility {
       const lum = 0.299 * ((bg >>> 16) & 0xFF) + 0.587 * ((bg >>> 8) & 0xFF) + 0.114 * (bg & 0xFF);
       // 窗口背景色与页面 bg_main 一致：页面布局未覆盖到的区域由窗口背景兜底
       win.setWindowBackgroundColor(this.colorToHex(bg));
+      // 状态栏与底部手势条都透明：页面内容/背景直接延伸到系统条下方（全屏沉浸）
       win.setWindowSystemBarProperties({
         statusBarColor: '#00000000',
         statusBarContentColor: lum < 128 ? '#FFFFFF' : '#000000',
-        navigationBarColor: this.colorToHex(bg),
+        navigationBarColor: '#00000000',
         navigationBarContentColor: lum < 128 ? '#FFFFFF' : '#000000'
       });
       console.info('✅ 系统条着色完成: ' + this.colorToHex(bg));
@@ -98,6 +102,8 @@ export default class EntryAbility extends UIAbility {
     // 全屏沉浸式布局的安全区高度兜底值（真实值由 publishSafeAreaInsets 在窗口就绪后发布）
     AppStorage.setOrCreate('statusBarVp', 46);
     AppStorage.setOrCreate('navBarVp', 28);
+    // 赚钱计时定时调度：应用进程存活期间检查每日定时窗口（到点自动开始/结束）
+    EarningSchedule.start(this.context);
   }
 
 

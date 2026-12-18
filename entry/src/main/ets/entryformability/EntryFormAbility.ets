@@ -2,6 +2,7 @@ import { FormExtensionAbility, formBindingData, formInfo, formProvider } from '@
 import { Want } from '@kit.AbilityKit';
 import { common } from '@kit.AbilityKit';
 import dataPreferences from '@ohos.data.preferences';
+import { countsAsExpense } from '../common/TxnType';
 
 const FORM_IDS_KEY: string = 'widget_form_ids';
 const DEFAULT_LEDGER_ID: number = 1;
@@ -11,10 +12,11 @@ interface WidgetBill {
   type: string;
   date: number;
   ledgerId?: number;
+  txnType?: string;
 }
 
 // 汇总卡片展示数据：今日支出 / 本月支出 / 预算进度（口径与主应用一致：当前账本）
-export function buildCardData(context: common.Context): Record<string, string | number | boolean> {
+export function buildCardData(context: common.Context, currentBills?: WidgetBill[]): Record<string, string | number | boolean> {
   const data: Record<string, string | number | boolean> = {
     'todayExpense': '0.00',
     'monthExpense': '0.00',
@@ -27,8 +29,7 @@ export function buildCardData(context: common.Context): Record<string, string | 
   };
   try {
     const prefs = dataPreferences.getPreferencesSync(context, { name: 'bill_data' });
-    const raw = prefs.getSync('bills_key', '[]') as string;
-    const bills = JSON.parse(raw) as WidgetBill[];
+    const bills = currentBills ?? (JSON.parse(prefs.getSync('bills_key', '[]') as string) as WidgetBill[]);
 
     let ledgerId = DEFAULT_LEDGER_ID;
     const curId = prefs.getSync('current_ledger_id', '') as string;
@@ -42,20 +43,22 @@ export function buildCardData(context: common.Context): Record<string, string | 
     const now = new Date();
     const todayStart = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
     const monthStart = new Date(now.getFullYear(), now.getMonth(), 1).getTime();
+    const tomorrow = new Date(now.getFullYear(), now.getMonth(), now.getDate() + 1).getTime();
+    const nextMonth = new Date(now.getFullYear(), now.getMonth() + 1, 1).getTime();
     let todayTotal = 0;
     let monthTotal = 0;
     bills.forEach((bill: WidgetBill) => {
-      if (bill.type !== '支出') {
+      if (!countsAsExpense(bill.type, bill.txnType)) {
         return;
       }
       const billLedger = bill.ledgerId !== undefined ? bill.ledgerId : DEFAULT_LEDGER_ID;
       if (billLedger !== ledgerId) {
         return;
       }
-      if (bill.date >= todayStart) {
+      if (bill.date >= todayStart && bill.date < tomorrow) {
         todayTotal += bill.amount;
       }
-      if (bill.date >= monthStart) {
+      if (bill.date >= monthStart && bill.date < nextMonth) {
         monthTotal += bill.amount;
       }
     });
@@ -95,7 +98,7 @@ export function buildCardData(context: common.Context): Record<string, string | 
 }
 
 // 主应用数据变更后调用：刷新所有已添加的桌面卡片
-export async function updateAllWidgetCards(context: common.Context): Promise<void> {
+export async function updateAllWidgetCards(context: common.Context, currentBills?: WidgetBill[]): Promise<void> {
   try {
     const prefs = dataPreferences.getPreferencesSync(context, { name: 'bill_data' });
     const raw = prefs.getSync(FORM_IDS_KEY, '[]') as string;
@@ -103,7 +106,7 @@ export async function updateAllWidgetCards(context: common.Context): Promise<voi
     if (ids.length === 0) {
       return;
     }
-    const data = buildCardData(context);
+    const data = buildCardData(context, currentBills);
     for (let i = 0; i < ids.length; i++) {
       try {
         await formProvider.updateForm(ids[i], formBindingData.createFormBindingData(data));

@@ -216,6 +216,7 @@ struct CategoryManagePage {
           .fontSize(24)
           .fontWeight(FontWeight.Bold)
           .fontColor([$r('app.color.text_primary')])
+          .accessibilityText('返回')
           .scale({ x: this.pressedChipKey === 'back' ? 0.8 : 1, y: this.pressedChipKey === 'back' ? 0.8 : 1 })
           .animation({ curve: MotionCurves.PRESS })
           .onTouch((event: TouchEvent) => {
@@ -292,7 +293,7 @@ struct CategoryManagePage {
                   .borderRadius(8)
                   .border({ width: 1, color: $r('app.color.border_color') })
                   .padding({ left: 12, right: 12 })
-                  .height(36)
+                  .constraintSize({ minHeight: 36 })
                   .fontSize(15)
                   .layoutWeight(1)
                   .onChange((val: string) => { this.editCategoryName = val; })
@@ -302,7 +303,7 @@ struct CategoryManagePage {
                   .backgroundColor(this.brandMain)
                   .fontColor($r('app.color.text_white'))
                   .borderRadius(8)
-                  .height(36)
+                  .constraintSize({ minHeight: 36 })
                   .padding({ left: 12, right: 12 })
                   .fontSize(14)
                   .margin({ left: 8 })
@@ -312,7 +313,7 @@ struct CategoryManagePage {
                   .backgroundColor('transparent')
                   .fontColor($r('app.color.text_secondary'))
                   .borderRadius(8)
-                  .height(36)
+                  .constraintSize({ minHeight: 36 })
                   .padding({ left: 12, right: 12 })
                   .fontSize(14)
                   .margin({ left: 4 })
@@ -346,10 +347,8 @@ struct CategoryManagePage {
                   .fontColor($r('app.color.text_secondary'))
                   .margin({ right: 12 })
 
-                Image($r('sys.media.ohos_ic_public_edit'))
-                  .width(20)
-                  .height(20)
-                  .fillColor(this.brandMain)
+                SymbolGlyph($r('sys.symbol.square_and_pencil')).fontSize(20).fontColor([this.brandMain])
+                  .accessibilityText('编辑')
                   .onClick(() => {
                     animateTo({ curve: AnimationConfig.SPRING_SOFT }, () => {
                       this.editingCategory = cat;
@@ -358,10 +357,8 @@ struct CategoryManagePage {
                   })
                   .margin({ right: 10 })
 
-                Image($r('sys.media.ohos_ic_public_remove'))
-                  .width(20)
-                  .height(20)
-                  .fillColor($r('app.color.expense_red'))
+                SymbolGlyph($r('sys.symbol.trash')).fontSize(20).fontColor([$r('app.color.expense_red')])
+                  .accessibilityText('删除')
                   .onClick(() => { this.deleteCategory(cat); })
               }
             }
@@ -372,8 +369,8 @@ struct CategoryManagePage {
             .margin({ bottom: 8 })
             .shadow({ radius: 6, color: $r('app.color.shadow_color'), offsetX: 0, offsetY: 2 })
             .transition(TransitionEffect.OPACITY
-              .combine(TransitionEffect.scale({ x: 0.9, y: 0.9 }))
-              .animation({ curve: AnimationConfig.SPRING }))
+              .animation({ curve: AnimationConfig.SPRING })
+              .combine(TransitionEffect.scale({ x: 0.9, y: 0.9 })))
             .scale({ x: this.pressedChipKey === 'item_' + index ? 0.96 : 1, y: this.pressedChipKey === 'item_' + index ? 0.96 : 1 })
             .animation({ curve: MotionCurves.PRESS })
             .onTouch((event: TouchEvent) => {

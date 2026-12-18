@@ -8,11 +8,12 @@ import {
   CATEGORIES,
   AnimationConfig
 } from './Index';
+import { SegmentButtonV2ItemOptions } from '@kit.ArkUI';
+import { AppSegment } from '../common/AppSegment';
 import { MotionCurves } from '../common/Motion';
 import { BrandSignals, DeviceSignals } from '../common/V2Signals';
 
 const WEEK_LABELS: string[] = ['周一', '周二', '周三', '周四', '周五', '周六', '周日'];
-const FREQ_LABELS: string[] = ['每周', '每月', '每年'];
 const DAY_NUMBERS: number[] = [];
 for (let i = 1; i <= 31; i++) {
   DAY_NUMBERS.push(i);
@@ -49,6 +50,8 @@ struct RecurringEditDialog {
   title: string = '新建周期账单';
   paramRule: RecurringBill | null = null;
   paramLedgers: LedgerItem[] = [];
+  private typeItems: SegmentButtonV2ItemOptions[] = [{ text: '支出' }, { text: '收入' }];
+  private freqItems: SegmentButtonV2ItemOptions[] = [{ text: '每周' }, { text: '每月' }, { text: '每年' }];
   @State name: string = '';
   @State amountText: string = '';
   @State billType: '收入' | '支出' = '支出';
@@ -170,45 +173,25 @@ struct RecurringEditDialog {
             .onChange((val: string) => { this.amountText = val; })
             .margin({ bottom: 14 })
 
-          // 类型
           this.ChipLabel('类型')
-          Row() {
-            ForEach(['支出', '收入'] as ('收入' | '支出')[], (t: '收入' | '支出') => {
-              Text(t)
-                .fontSize(13)
-                .fontColor(this.billType === t ? this.brandMain : $r('app.color.text_secondary'))
-                .padding({ left: 12, right: 12, top: 6, bottom: 6 })
-                .borderRadius(8)
-                .backgroundColor(this.billType === t ? $r('app.color.category_btn_bg') : Color.Transparent)
-                .margin({ right: 8 })
-                .onClick(() => {
-                  animateTo({ curve: AnimationConfig.SPRING_SOFT }, () => {
-                    this.billType = t;
-                  });
-                })
-            }, (t: string) => t + this.billType)
-          }
-          .margin({ bottom: 14 })
+          AppSegment({
+            items: this.typeItems, selected: this.billType === '支出' ? 0 : 1,
+            trackColor: Color.Transparent, selectedFill: $r('app.color.category_btn_bg'), selectedTextColor: this.brandMain,
+            segmentHeight: 34, segmentPadding: 2, itemHeight: 30, itemRadius: 8,
+            onSelect: (index: number) => { this.billType = index === 0 ? '支出' : '收入'; }
+          }).width(120).margin({ bottom: 14 })
 
-          // 周期类型
           this.ChipLabel('重复频率')
-          Row() {
-            ForEach(['weekly', 'monthly', 'yearly'] as ('weekly' | 'monthly' | 'yearly')[], (f: 'weekly' | 'monthly' | 'yearly', idx: number) => {
-              Text(FREQ_LABELS[idx])
-                .fontSize(13)
-                .fontColor(this.freqType === f ? this.brandMain : $r('app.color.text_secondary'))
-                .padding({ left: 12, right: 12, top: 6, bottom: 6 })
-                .borderRadius(8)
-                .backgroundColor(this.freqType === f ? $r('app.color.category_btn_bg') : Color.Transparent)
-                .margin({ right: 8 })
-                .onClick(() => {
-                  animateTo({ curve: AnimationConfig.SPRING_SOFT }, () => {
-                    this.freqType = f;
-                  });
-                })
-            }, (f: string) => f + this.freqType)
-          }
-          .margin({ bottom: 14 })
+          AppSegment({
+            items: this.freqItems, selected: this.freqType === 'weekly' ? 0 : (this.freqType === 'monthly' ? 1 : 2),
+            trackColor: Color.Transparent, selectedFill: $r('app.color.category_btn_bg'), selectedTextColor: this.brandMain,
+            segmentHeight: 34, segmentPadding: 2, itemHeight: 30, itemRadius: 8,
+            onSelect: (index: number) => {
+              animateTo({ curve: AnimationConfig.SPRING_SOFT }, () => {
+                this.freqType = index === 0 ? 'weekly' : (index === 1 ? 'monthly' : 'yearly');
+              });
+            }
+          }).width(180).margin({ bottom: 14 })
 
           // 重复日
           if (this.freqType === 'weekly') {
@@ -584,6 +567,7 @@ struct RecurringManagePage {
           .fontSize(24)
           .fontWeight(FontWeight.Bold)
           .fontColor([$r('app.color.text_primary')])
+          .accessibilityText('返回')
           .scale({ x: this.pressedChipKey === 'back' ? 0.8 : 1, y: this.pressedChipKey === 'back' ? 0.8 : 1 })
           .animation({ curve: MotionCurves.PRESS })
           .onTouch((event: TouchEvent) => {
@@ -607,6 +591,7 @@ struct RecurringManagePage {
         SymbolGlyph($r('sys.symbol.plus'))
           .fontSize(24)
           .fontColor([this.brandMain])
+          .accessibilityText('添加')
           .scale({ x: this.pressedChipKey === 'add' ? 0.8 : 1, y: this.pressedChipKey === 'add' ? 0.8 : 1 })
           .animation({ curve: MotionCurves.PRESS })
           .onTouch((event: TouchEvent) => {
@@ -696,17 +681,13 @@ struct RecurringManagePage {
                       this.toggleRule(item, isOn);
                     })
 
-                  Image($r('sys.media.ohos_ic_public_edit'))
-                    .width(20)
-                    .height(20)
-                    .fillColor(this.brandMain)
+                  SymbolGlyph($r('sys.symbol.square_and_pencil')).fontSize(20).fontColor([this.brandMain])
+                    .accessibilityText('编辑')
                     .margin({ right: 12 })
                     .onClick(() => { this.openEditDialog(item); })
 
-                  Image($r('sys.media.ohos_ic_public_remove'))
-                    .width(20)
-                    .height(20)
-                    .fillColor($r('app.color.expense_red'))
+                  SymbolGlyph($r('sys.symbol.trash')).fontSize(20).fontColor([$r('app.color.expense_red')])
+                    .accessibilityText('删除')
                     .onClick(() => { this.deleteRule(item); })
                 }
                 .width('100%')
@@ -717,8 +698,8 @@ struct RecurringManagePage {
               .borderRadius(16)
               .margin({ bottom: 12 })
               .transition(TransitionEffect.OPACITY
-                .combine(TransitionEffect.scale({ x: 0.9, y: 0.9 }))
-                .animation({ curve: AnimationConfig.SPRING }))
+                .animation({ curve: AnimationConfig.SPRING })
+                .combine(TransitionEffect.scale({ x: 0.9, y: 0.9 })))
               .scale({ x: this.pressedChipKey === 'item_' + index ? 0.96 : 1, y: this.pressedChipKey === 'item_' + index ? 0.96 : 1 })
               .animation({ curve: MotionCurves.PRESS })
               .onTouch((event: TouchEvent) => {

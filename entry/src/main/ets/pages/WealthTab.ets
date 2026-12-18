@@ -1,9 +1,18 @@
+import { hapticTick } from '../common/Haptics';
+import { commitStrings } from '../common/LedgerPosting';
+import { accountNetCents, amountInCents, totalBalance } from '../common/CampusFlows';
+import { CashSummary, CAMPUS_PLAN_KEY, readBudget } from '../common/CampusBudget';
+import { daysToGoal, convertGoalUnit, dailyGoalAmount } from '../common/LivingPlan';
 import dataPreferences from '@ohos.data.preferences';
 import { common, ConfigurationConstant } from '@kit.AbilityKit';
 import { AnimationConfig, BillItem, DEFAULT_LEDGER_ID, LedgerItem } from './Index';
-import { MotionCurves } from '../common/Motion';
+import { rightMenuOptions } from '../common/NativeMenu';
+import { MotionCurves, PRESS_FEEDBACK, segmentSwap, staggerDelay } from '../common/Motion';
 import { ASSET_PALETTE } from '../common/AppTheme';
 import { HandIcon } from '../common/HandIcon';
+import { AppChip } from '../common/AppChip';
+import { SegmentButtonV2ItemOptions } from '@kit.ArkUI';
+import { AppSegment } from '../common/AppSegment';
 import {
   CHALLENGE_TEMPLATES,
   ChallengeTemplate,
@@ -18,13 +27,18 @@ import {
   getChallengePlannedTotal
 } from '../common/Gameplay';
 import { BrandSignals, ColorModeSignals, DeviceSignals, WealthSignals } from '../common/V2Signals';
+import { countsAsExpense, countsAsIncome, normalizeTxn } from '../common/TxnType';
+import { ACCOUNT_TYPE_KEYS, ACCOUNT_TYPE_LABELS, accountTypeIcon, accountTypeLabel, inferAccountType, ACCOUNT_TYPE_CASH } from '../common/AccountType';
 
 interface FundAccount {
   name: string;
-  amount: number;
+  amount: number;   // 当前余额
+  type?: string;    // 账户类型（AccountType.ets）
+  initial?: number; // 初始余额，用于按账单校准
+  archived?: boolean; // 归档账户不在列表展示
 }
 
-interface CreditAccount {
+export interface CreditAccount {
   id: number;
   name: string;
   debt: number;
@@ -226,7 +240,7 @@ struct CreditAccountDialog {
       }
       .width('100%')
     }
-    .width('85%')
+    .width('85%').constraintSize({ maxWidth: 488 })
     .padding(20)
     .backgroundColor($r('app.color.card_bg'))
     .borderRadius(24)
@@ -242,9 +256,11 @@ struct FundAccountDialog {
   });
   @State inputName: string = '';
   @State inputAmount: string = '';
+  @State inputInitial: string = '';
+  @State selectedType: string = ACCOUNT_TYPE_CASH;
   title: string = '添加资金账户';
   confirmText: string = '确定';
-  onConfirm: (name: string, amount: number) => void = () => {};
+  onConfirm: (name: string, amount: number, type: string, initial: number) => void = () => {};
   onCancel?: () => void;
 
   build() {
@@ -265,10 +281,37 @@ struct FundAccountDialog {
         .borderColor($r('app.color.border_color'))
         .borderWidth(1)
         .padding({ left: 16, right: 16 })
-        .onChange((val: string) => { this.inputName = val; })
+        .onChange((val: string) => {
+          this.inputName = val;
+          if (this.title === '添加资金账户') {
+            this.selectedType = inferAccountType(val.trim());
+          }
+        })
         .margin({ bottom: 12 })
 
-      TextInput({ placeholder: '账户余额', text: this.inputAmount })
+      // 账户类型：现金 / 银行卡 / 微信 / 支付宝 / 校园卡 / 饭卡 / 储蓄 / 其他
+      Scroll() {
+        Row({ space: 8 }) {
+          ForEach(ACCOUNT_TYPE_KEYS, (key: string) => {
+            Button(ACCOUNT_TYPE_LABELS[key])
+              .type(ButtonType.Capsule)
+              .fontSize(13)
+              .height(32)
+              .padding({ left: 12, right: 12 })
+              .backgroundColor(this.selectedType === key ? this.brandMain : $r('app.color.category_btn_bg'))
+              .fontColor(this.selectedType === key ? $r('app.color.text_white') : $r('app.color.text_primary'))
+              .borderWidth(1)
+              .borderColor(this.selectedType === key ? this.brandMain : 'transparent')
+              .onClick(() => { this.selectedType = key; })
+          }, (key: string) => key)
+        }
+      }
+      .scrollable(ScrollDirection.Horizontal)
+      .scrollBar(BarState.Off)
+      .width('100%')
+      .margin({ bottom: 12 })
+
+      TextInput({ placeholder: '当前余额', text: this.inputAmount })
         .width('100%')
         .height(44)
         .fontSize(16)
@@ -279,7 +322,26 @@ struct FundAccountDialog {
         .padding({ left: 16, right: 16 })
         .type(InputType.NUMBER_DECIMAL)
         .onChange((val: string) => { this.inputAmount = val; })
-        .margin({ bottom: 20 })
+        .margin({ bottom: 8 })
+
+      TextInput({ placeholder: '初始余额（可选，用于按账单校准）', text: this.inputInitial })
+        .width('100%')
+        .height(44)
+        .fontSize(14)
+        .borderRadius(12)
+        .backgroundColor($r('app.color.card_bg'))
+        .borderColor($r('app.color.border_color'))
+        .borderWidth(1)
+        .padding({ left: 16, right: 16 })
+        .type(InputType.NUMBER_DECIMAL)
+        .onChange((val: string) => { this.inputInitial = val; })
+        .margin({ bottom: 8 })
+
+      Text('余额会随记账自动增减；填了初始余额后，可用「按账单校准」重算。')
+        .fontSize(11)
+        .fontColor($r('app.color.text_secondary'))
+        .width('100%')
+        .margin({ bottom: 16 })
 
       Row() {
         Button('取消')
@@ -311,12 +373,112 @@ struct FundAccountDialog {
               this.getUIContext().getPromptAction().showToast({ message: '请输入有效金额', duration: 1500 });
               return;
             }
-            this.onConfirm(name, amount);
+            const initial: number = this.inputInitial.trim().length > 0 ? parseFloat(this.inputInitial) : amount;
+            if (isNaN(initial)) {
+              this.getUIContext().getPromptAction().showToast({ message: '初始余额格式不正确', duration: 1500 });
+              return;
+            }
+            this.onConfirm(name, amount, this.selectedType, initial);
           })
       }
       .width('100%')
     }
-    .width('85%')
+    .width('85%').constraintSize({ maxWidth: 488 })
+    .padding(20)
+    .backgroundColor($r('app.color.card_bg'))
+    .borderRadius(24)
+  }
+}
+
+// ========== 生活费结余结转：选择目标 ==========
+@CustomDialog
+struct CarryOverDialog {
+  @StorageProp('brand_main') brandMain: string = '#4E6EF2';
+  controller: CustomDialogController = new CustomDialogController({
+    builder: () => {}
+  });
+  goals: SavingGoal[] = [];
+  amount: number = 0;
+  @State input: string = '';
+  days: number = 0;
+  onPick: (index: number, amount: number) => void = () => {};
+  onCancel?: () => void;
+
+  private remaining(): string {
+    const cents = amountInCents(this.input);
+    if (!this.input.length) return '输入要存下的金额，再选择目标';
+    if (cents <= 0 || cents > Math.round(this.amount * 100)) return '金额需大于零且不超过可用结余';
+    const rest = Math.round(this.amount * 100) - cents;
+    return '还可用 ¥' + (rest / 100).toFixed(2) +
+      (this.days > 0 ? ' · 每天 ¥' + (Math.floor(rest / this.days) / 100).toFixed(2) : '');
+  }
+
+  build() {
+    Column() {
+      Text('结余结转')
+        .fontSize(19)
+        .fontWeight(FontWeight.Bold)
+        .fontColor($r('app.color.text_primary'))
+        .alignSelf(ItemAlign.Start)
+      Text('最多可存 ¥' + this.amount.toFixed(2) + '，只增加储蓄预留，不扣账户余额。')
+        .fontSize(13).fontColor($r('app.color.text_secondary')).alignSelf(ItemAlign.Start)
+        .margin({ top: 6, bottom: 10 })
+      Row({ space: 6 }) {
+        TextInput({ placeholder: '想存多少', text: this.input }).type(InputType.NUMBER_DECIMAL)
+          .height(46).layoutWeight(1).onChange((text: string) => { this.input = text; })
+        Button('一半', { buttonStyle: ButtonStyleMode.TEXTUAL }).height(44).fontColor(this.brandMain)
+          .padding(8).onClick(() => { this.input = (Math.floor(Math.round(this.amount * 100) / 2) / 100).toFixed(2); })
+        Button('全部', { buttonStyle: ButtonStyleMode.TEXTUAL }).height(44).fontColor(this.brandMain)
+          .padding(8).onClick(() => { this.input = this.amount.toFixed(2); })
+      }.width('100%')
+      Text(this.remaining()).fontSize(13).fontColor(this.brandMain)
+        .alignSelf(ItemAlign.Start).margin({ top: 6, bottom: 12 })
+
+      Scroll() {
+        Column({ space: 8 }) {
+          ForEach(this.goals, (goal: SavingGoal, index: number) => {
+            Row() {
+              Column() {
+                Text(goal.name)
+                  .fontSize(15)
+                  .fontColor($r('app.color.text_primary'))
+                  .maxLines(1)
+                  .textOverflow({ overflow: TextOverflow.Ellipsis })
+                Text('已存 ¥' + goal.saved.toFixed(2) + ' / ¥' + goal.target.toFixed(2))
+                  .fontSize(11)
+                  .fontColor($r('app.color.text_secondary'))
+                  .margin({ top: 2 })
+              }
+              .alignItems(HorizontalAlign.Start)
+              .layoutWeight(1)
+
+              SymbolGlyph($r('sys.symbol.chevron_right'))
+                .fontSize(14)
+                .fontColor([$r('app.color.text_secondary')])
+            }
+            .width('100%')
+            .padding({ left: 14, right: 14, top: 10, bottom: 10 })
+            .borderRadius(12)
+            .backgroundColor($r('app.color.category_btn_bg'))
+            .enabled(amountInCents(this.input) > 0 && amountInCents(this.input) <= Math.round(this.amount * 100))
+            .onClick(() => { this.onPick(index, amountInCents(this.input) / 100); })
+          }, (goal: SavingGoal) => goal.id.toString())
+        }
+        .width('100%')
+      }
+      .constraintSize({ maxHeight: 320 })
+      .scrollBar(BarState.Off)
+      .width('100%')
+
+      Button('取消')
+        .width('100%')
+        .height(42)
+        .margin({ top: 12 })
+        .backgroundColor('transparent')
+        .fontColor($r('app.color.text_secondary'))
+        .onClick(() => { this.onCancel?.(); })
+    }
+    .width('85%').constraintSize({ maxWidth: 488 })
     .padding(20)
     .backgroundColor($r('app.color.card_bg'))
     .borderRadius(24)
@@ -334,18 +496,43 @@ export struct SavingGoalDialog {
   @State inputTarget: string = '';
   @State inputSaved: string = '';
   @State deadline: number = 0;  // 截止日时间戳，0 = 未设置
-  @State unitWan: boolean = false;  // 金额单位：false 个（元）| true 万
+  @State unitWan: boolean = false;  // 金额单位：false 元 | true 万元
   title: string = '添加存钱目标';
   confirmText: string = '确定';
   onConfirm: (name: string, target: number, saved: number, deadline: number) => void = () => {};
   onCancel?: () => void;
+
+  private units: SegmentButtonV2ItemOptions[] = [{ text: '元' }, { text: '万元' }];
+
+  private preview(): string {
+    const scale = this.unitWan ? 10000 : 1;
+    const target = Math.round(Number(this.inputTarget) * scale * 100) / 100;
+    const saved = Math.round(Number(this.inputSaved) * scale * 100) / 100;
+    if (!Number.isFinite(target) || target <= 0) return '输入目标金额，试算每天要存多少钱';
+    if (!Number.isFinite(saved) || saved < 0) return '请检查已存金额';
+    if (saved >= target) return '已存够目标金额';
+    const gap = '还差 ¥' + (target - saved).toFixed(2);
+    if (!this.deadline) return gap + '，选个截止日看看每天要存多少';
+    const days = daysToGoal(new Date(), new Date(this.deadline));
+    if (days < 0) return gap + '，原定日期已过';
+    if (days === 0) return '今天截止，' + gap;
+    return '含今天共 ' + (days + 1) + ' 天，每天存 ¥' + dailyGoalAmount(target, saved, days).toFixed(2);
+  }
+
+  private selectUnit(wan: boolean): void {
+    if (this.unitWan === wan) return;
+    this.inputTarget = convertGoalUnit(this.inputTarget, wan);
+    this.inputSaved = convertGoalUnit(this.inputSaved, wan);
+    this.unitWan = wan;
+  }
 
   formatDeadline(ts: number): string {
     const d = new Date(ts);
     return `${d.getFullYear()}年${d.getMonth() + 1}月${d.getDate()}日`;
   }
 
-  build() {
+  @Builder
+  GoalFields() {
     Column() {
       Text(this.title)
         .fontSize(20)
@@ -354,53 +541,19 @@ export struct SavingGoalDialog {
         .alignSelf(ItemAlign.Start)
         .margin({ bottom: 16 })
 
-      // 金额单位切换（个 / 万，滑块过渡）
       Row() {
-        Text('金额单位')
-          .fontSize(15)
-          .fontColor($r('app.color.text_primary'))
+        Text('金额单位').fontSize(15).fontColor($r('app.color.text_primary'))
         Blank()
-        Stack({ alignContent: Alignment.Start }) {
-          Column()
-            .width(40)
-            .height(28)
-            .borderRadius(14)
-            .backgroundColor($r('app.color.category_btn_bg'))
-            .offset({ x: this.unitWan ? 40 : 0 })
+        AppSegment({
+          items: this.units, selected: this.unitWan ? 1 : 0,
+          onSelect: (index: number) => { this.selectUnit(index === 1); },
+          segmentHeight: 38, itemHeight: 32, labelSize: 14
+        }).width(134)
+      }.width('100%').margin({ bottom: 14 })
 
-          Row() {
-            Text('个')
-              .fontSize(13)
-              .fontWeight(FontWeight.Medium)
-              .fontColor(this.unitWan ? $r('app.color.text_secondary') : this.brandMain)
-              .width(40)
-              .height(28)
-              .textAlign(TextAlign.Center)
-              .onClick(() => {
-                animateTo({ curve: AnimationConfig.SPRING_SOFT }, () => { this.unitWan = false; });
-              })
-
-            Text('万')
-              .fontSize(13)
-              .fontWeight(FontWeight.Medium)
-              .fontColor(this.unitWan ? this.brandMain : $r('app.color.text_secondary'))
-              .width(40)
-              .height(28)
-              .textAlign(TextAlign.Center)
-              .onClick(() => {
-                animateTo({ curve: AnimationConfig.SPRING_SOFT }, () => { this.unitWan = true; });
-              })
-          }
-        }
-        .height(30)
-        .borderRadius(15)
-        .border({ width: 1, color: $r('app.color.border_color') })
-        .backgroundColor($r('app.color.card_bg'))
-      }
-      .width('100%')
-      .margin({ bottom: 16 })
-
-      TextInput({ placeholder: '目标名称（如：旅行基金）', text: this.inputName })
+      Text('目标名称').fontSize(14).fontColor($r('app.color.text_secondary'))
+        .alignSelf(ItemAlign.Start).margin({ bottom: 6 })
+      TextInput({ placeholder: '目标名称（如：考证费、毕业旅行）', text: this.inputName })
         .width('100%')
         .height(44)
         .fontSize(16)
@@ -412,6 +565,8 @@ export struct SavingGoalDialog {
         .onChange((val: string) => { this.inputName = val; })
         .margin({ bottom: 12 })
 
+      Text(this.unitWan ? '目标金额（万元）' : '目标金额（元）')
+        .fontSize(14).fontColor($r('app.color.text_secondary')).alignSelf(ItemAlign.Start).margin({ bottom: 6 })
       TextInput({ placeholder: this.unitWan ? '目标金额（万元）' : '目标金额（元）', text: this.inputTarget })
         .width('100%')
         .height(44)
@@ -425,6 +580,8 @@ export struct SavingGoalDialog {
         .onChange((val: string) => { this.inputTarget = val; })
         .margin({ bottom: 12 })
 
+      Text(this.unitWan ? '已存金额（万元）' : '已存金额（元）')
+        .fontSize(14).fontColor($r('app.color.text_secondary')).alignSelf(ItemAlign.Start).margin({ bottom: 6 })
       TextInput({ placeholder: this.unitWan ? '已存金额（万元）' : '已存金额（元）', text: this.inputSaved })
         .width('100%')
         .height(44)
@@ -462,7 +619,7 @@ export struct SavingGoalDialog {
       .backgroundColor($r('app.color.card_bg'))
       .border({ width: 1, color: $r('app.color.border_color') })
       .padding({ left: 16, right: 16 })
-      .margin({ bottom: 20 })
+      .margin({ bottom: 12 })
       .onClick(() => {
         this.getUIContext().showDatePickerDialog({
           start: new Date(),
@@ -473,6 +630,13 @@ export struct SavingGoalDialog {
           }
         });
       })
+
+      Row({ space: 8 }) {
+        SymbolGlyph($r('sys.symbol.flag_checkered')).fontSize(18).fontColor([this.brandMain])
+        Text(this.preview()).fontSize(14).lineHeight(21).fontWeight(FontWeight.Medium)
+          .fontColor($r('app.color.text_primary')).layoutWeight(1)
+      }.width('100%').padding(12).borderRadius(14).backgroundColor($r('app.color.category_btn_bg'))
+        .margin({ bottom: 16 })
 
       Row() {
         Button('取消')
@@ -495,27 +659,38 @@ export struct SavingGoalDialog {
           .layoutWeight(1)
           .onClick(() => {
             const name = this.inputName.trim();
-            const targetRaw = parseFloat(this.inputTarget);
-            const savedRaw = parseFloat(this.inputSaved);
+            const targetRaw = Number(this.inputTarget);
+            const savedRaw = Number(this.inputSaved);
             if (!name) {
               this.getUIContext().getPromptAction().showToast({ message: '请输入目标名称', duration: 1500 });
               return;
             }
-            if (isNaN(targetRaw) || targetRaw <= 0) {
+            if (!Number.isFinite(targetRaw) || targetRaw <= 0) {
               this.getUIContext().getPromptAction().showToast({ message: '请输入有效的目标金额', duration: 1500 });
               return;
             }
             // 按所选单位换算成元，并消除浮点误差
             const multiplier = this.unitWan ? 10000 : 1;
             const target = Math.round(targetRaw * multiplier * 100) / 100;
-            const saved = isNaN(savedRaw) || savedRaw < 0 ? 0 : Math.round(savedRaw * multiplier * 100) / 100;
+            const saved = Math.round(savedRaw * multiplier * 100) / 100;
+            if (target < 0.01 || !Number.isFinite(target) || !Number.isFinite(saved) || saved < 0) {
+              this.getUIContext().getPromptAction().showToast({ message: '请检查目标金额与已存金额' });
+              return;
+            }
             this.onConfirm(name, target, saved, this.deadline);
           })
       }
       .width('100%')
     }
-    .width('85%')
-    .padding(20)
+    .width('100%').padding(20)
+  }
+
+  build() {
+    Scroll() {
+      this.GoalFields()
+    }
+    .width('92%').constraintSize({ maxWidth: 488, maxHeight: '90%' }).scrollBar(BarState.Auto)
+    .align(Alignment.Top)
     .backgroundColor($r('app.color.card_bg'))
     .borderRadius(24)
   }
@@ -689,7 +864,7 @@ struct ChallengeStartDialog {
       }
       .width('100%')
     }
-    .width('85%')
+    .width('85%').constraintSize({ maxWidth: 488 })
     .padding(20)
     .backgroundColor($r('app.color.card_bg'))
     .borderRadius(24)
@@ -788,7 +963,7 @@ struct WishAddDialog {
       }
       .width('100%')
     }
-    .width('85%')
+    .width('85%').constraintSize({ maxWidth: 488 })
     .padding(20)
     .backgroundColor($r('app.color.card_bg'))
     .borderRadius(24)
@@ -805,14 +980,8 @@ struct ProfileOptionChip {
   @Param onTap: () => void = () => {};
 
   build() {
-    Text(this.label)
-      .fontSize(13)
-      .fontColor(this.selected ? $r('app.color.text_white') : $r('app.color.text_primary'))
-      .padding({ left: 14, right: 14, top: 7, bottom: 7 })
-      .backgroundColor(this.selected ? this.brandMain : $r('app.color.category_btn_bg'))
-      .borderRadius(16)
-      .margin({ right: 8, bottom: 8 })
-      .onClick(() => { this.onTap(); })
+    AppChip({ label: this.label, selected: this.selected, brandMain: this.brandMain,
+      onTap: () => { this.onTap(); } })
   }
 }
 
@@ -1021,7 +1190,7 @@ struct FinanceProfileDialog {
       }
       .width('100%')
     }
-    .width('85%')
+    .width('85%').constraintSize({ maxWidth: 488 })
     .padding(20)
     .backgroundColor($r('app.color.card_bg'))
     .borderRadius(24)
@@ -1031,17 +1200,26 @@ struct FinanceProfileDialog {
 // ========== 财富页 ==========
 @ComponentV2
 export struct WealthTab {
+  private readonly actionMenu: MenuOptions = rightMenuOptions(false);
   // V2 全局信号（AppStorageV2 桥接层，替代原 @StorageProp）
   @Local brandSignals: BrandSignals = BrandSignals.connect();
   @Computed get brandMain(): string { return this.brandSignals.main; }
   @Computed get brandTint(): string { return this.brandSignals.tint; }
   @Local deviceSignals: DeviceSignals = DeviceSignals.connect();
+  @Computed get wide(): boolean { return this.deviceSignals.isWideScreen; }
   // 沉浸式布局：状态栏避让高度（顶部占位条内部消化，背景延伸到状态栏下）
   @Computed get statusBarVp(): number { return this.deviceSignals.statusBarVp; }
   // 底部手势条避让高度：滚动内容尾部留白据此避开悬浮页签栏
   @Computed get navBarVp(): number { return this.deviceSignals.navBarVp; }
   // 总资产变化（记账/资产明细页改动）时触发资金账户刷新
   @Param totalAsset: number = 0;
+  @Param savingsReserve: number = 0;
+  @Param onPlanChanged: () => void = () => {};
+  @Local carrying: boolean = false;
+  @Param planned: boolean = false;
+  @Require @Param cash: CashSummary;
+  @Param openPlan: () => void = () => {};
+  @Param onVisibility: (visible: boolean) => void = () => {};
   // 资金账户在财富页被增删改后，通知首页刷新总资产
   @Param onAssetsChanged: () => void = () => {};
   // 信用账户/存钱目标变更时通知首页（刷新提醒中心角标，不必等打开弹窗）
@@ -1049,6 +1227,11 @@ export struct WealthTab {
   // 'asset' 资产 | 'saving' 存钱；StorageLink 便于资产明细页跳转时切回资产界面
   @Local wealthSignals: WealthSignals = WealthSignals.connect();
   @Computed get wealthMode(): string { return this.wealthSignals.mode; }
+  // 资产/存钱切换：系统 TabSegmentButtonV2 的选中下标（与 wealthMode 双向同步）
+  private wealthSegmentItems: SegmentButtonV2ItemOptions[] = [
+    { text: '资产' },
+    { text: '存钱' }
+  ];
   // 深浅色判断
   @Local colorModeSignals: ColorModeSignals = ColorModeSignals.connect();
   // 主导航栈（Index 传入）：存钱目标详情经系统路由表压入
@@ -1064,7 +1247,8 @@ export struct WealthTab {
   // 小眼睛：一键隐藏/显示资产金额（与资产明细页风格一致）
   @Local amountVisible: boolean = true;
   // 资产规划数据
-  @Local bills: BillItem[] = [];
+  @Param bills: BillItem[] = [];
+  private flowByMonth: Map<number, MonthFlows> = new Map<number, MonthFlows>();
   @Local monthBudget: number = 0;
   @Local healthResult: HealthResult = { score: 0, grade: '—', items: [], suggestions: [] };
   // 健康度动画：环形进度插值值 / 分数滚动显示值 / 评级徽章缩放
@@ -1094,18 +1278,38 @@ export struct WealthTab {
     this.loadAllData();
   }
 
-  @Monitor('totalAsset')
+  @Param accountRevision: number = 0;
+  @Monitor('accountRevision')
   onExternalRefresh(monitor: IMonitor): void {
-    this.loadFundAccounts();
-    this.loadBills().then((): void => {
-      this.computePlannerData();
+    this.loadFundAccounts().then(() => {
+      if (this.active) this.computePlannerData();
     });
+  }
+
+  @Param active: boolean = false;
+  @Param dayStart: number = 0;
+  @Param revision: number = 0;
+
+  @Monitor('active', 'revision', 'dayStart')
+  onPlannerChanged(): void {
+    if (!this.active) {
+      this.stopHealthAnimation();
+      return;
+    }
+    this.refreshPlanningData();
+  }
+
+  private async refreshPlanningData(): Promise<void> {
+    await this.loadBudget();
+    await this.loadLedgers();
+    this.computePlannerData();
   }
 
   // 目标详情页（存入/日记/编辑）返回后刷新存钱目标列表
   @Monitor('wealthRefreshFlag')
   onGoalDetailChanged(monitor: IMonitor): void {
     this.loadSavingGoals();
+    this.loadCreditAccounts();
     this.onWealthDataChanged();
   }
 
@@ -1120,7 +1324,6 @@ export struct WealthTab {
     await this.loadCreditAccounts();
     await this.loadSavingGoals();
     await this.loadWishList();
-    await this.loadBills();
     await this.loadBudget();
     await this.loadLedgers();
     await this.loadProfile();
@@ -1264,17 +1467,6 @@ export struct WealthTab {
   }
 
   // ---------- 账单与预算（资产规划用） ----------
-  async loadBills(): Promise<void> {
-    try {
-      const prefs = await dataPreferences.getPreferences(this.context, 'bill_data');
-      const data = await prefs.get('bills_key', '[]') as string;
-      this.bills = JSON.parse(data) as BillItem[];
-    } catch (e) {
-      console.error('加载账单失败', e);
-      this.bills = [];
-    }
-  }
-
   async loadBudget(): Promise<void> {
     try {
       const prefs = await dataPreferences.getPreferences(this.context, 'bill_data');
@@ -1425,11 +1617,28 @@ export struct WealthTab {
   }
 
   computePlannerData(): void {
+    this.indexMonthFlows();
     this.monthBudget = this.getBudgetForSelection();
     this.healthResult = this.getHealthResult();
     this.trendPoints = this.getNetAssetTrend();
     this.pieEntries = this.getPieEntries();
-    this.playHealthReveal();
+    if (this.active && this.wealthMode === 'asset' && this.healthScoreDisplay !== this.healthResult.score) {
+      this.playHealthReveal();
+    } else {
+      this.stopHealthAnimation();
+    }
+  }
+
+  private healthPopTimer: number = -1;
+
+  private stopHealthAnimation(): void {
+    if (this.healthPopTimer >= 0) clearTimeout(this.healthPopTimer);
+    if (this.healthCountTimer >= 0) clearInterval(this.healthCountTimer);
+    this.healthPopTimer = -1;
+    this.healthCountTimer = -1;
+    this.healthGradeScale = 1;
+    this.healthRingValue = this.healthResult.score;
+    this.healthScoreDisplay = this.healthResult.score;
   }
 
   // 健康度重算后的揭示动画：环形进度扫入 + 分数滚动上升 + 评级徽章回弹
@@ -1459,7 +1668,9 @@ export struct WealthTab {
     animateTo({ duration: 200, curve: AnimationConfig.SPRING }, () => {
       this.healthGradeScale = 1.25;
     });
-    setTimeout(() => {
+    if (this.healthPopTimer >= 0) clearTimeout(this.healthPopTimer);
+    this.healthPopTimer = setTimeout(() => {
+      this.healthPopTimer = -1;
       animateTo({ duration: 320, curve: AnimationConfig.SPRING }, () => {
         this.healthGradeScale = 1;
       });
@@ -1467,10 +1678,7 @@ export struct WealthTab {
   }
 
   aboutToDisappear(): void {
-    if (this.healthCountTimer >= 0) {
-      clearInterval(this.healthCountTimer);
-      this.healthCountTimer = -1;
-    }
+    this.stopHealthAnimation();
   }
 
   // ---------- 金额显示状态持久化 ----------
@@ -1497,8 +1705,19 @@ export struct WealthTab {
   async loadFundAccounts(): Promise<void> {
     try {
       const prefs = await dataPreferences.getPreferences(this.context, 'bill_data');
-      const data = await prefs.get('asset_categories', '[]') as string;
-      this.fundAccounts = JSON.parse(data) as FundAccount[];
+      const parsed = JSON.parse(prefs.getSync('asset_categories', '[]') as string) as FundAccount[];
+      // 旧版的当前余额已包含历史流水。用它反推初始余额，首次校准不会再算一遍历史账单。
+      const needsBase = parsed.some((account: FundAccount) => account.initial === undefined);
+      const net = needsBase ? accountNetCents(JSON.parse(prefs.getSync('bills_key', '[]') as string) as BillItem[]) :
+        new Map<string, number>();
+      this.fundAccounts = parsed.map((item: FundAccount): FundAccount => {
+        const type: string = item.type || inferAccountType(item.name);
+        const initial: number = item.initial ?? (Math.round(item.amount * 100) - (net.get(item.name) ?? 0)) / 100;
+        return { name: item.name, amount: item.amount, type, initial, archived: item.archived };
+      });
+      if (needsBase) {
+        await commitStrings(prefs, [{ key: 'asset_categories', value: JSON.stringify(this.fundAccounts) }]);
+      }
     } catch (e) {
       console.error('加载资金账户失败', e);
       this.fundAccounts = [];
@@ -1583,44 +1802,42 @@ export struct WealthTab {
 
   // ---------- 汇总计算 ----------
   getFundTotal(): number {
-    let total = 0;
-    for (const item of this.fundAccounts) {
-      total += item.amount;
-    }
-    return total;
+    return totalBalance(this.fundAccounts);
   }
 
   getTotalDebt(): number {
     let total = 0;
     for (const item of this.creditAccounts) {
-      total += item.debt;
+      total += Math.round(item.debt * 100);
     }
-    return total;
+    return total / 100;
   }
 
   getNetAsset(): number {
-    return this.getFundTotal() - this.getTotalDebt();
+    return Math.round((this.getFundTotal() - this.getTotalDebt()) * 100) / 100;
   }
 
   // ---------- 资产规划：数据计算 ----------
-  // 某月收支（按所选账本过滤，0 = 全部账本）
-  getMonthFlows(year: number, month: number): MonthFlows {
-    let income = 0;
-    let expense = 0;
-    for (const b of this.bills) {
-      if (this.selectedLedgerId !== 0 && (b.ledgerId ?? DEFAULT_LEDGER_ID) !== this.selectedLedgerId) {
-        continue;
+  // 资产趋势、健康评估和每个存钱目标共享一份月汇总，避免在渲染每行时重复扫描账单。
+  private indexMonthFlows(): void {
+    this.flowByMonth.clear();
+    for (const bill of this.bills) {
+      if (this.selectedLedgerId !== 0 && (bill.ledgerId ?? DEFAULT_LEDGER_ID) !== this.selectedLedgerId) continue;
+      const date = new Date(bill.date);
+      const key = date.getFullYear() * 12 + date.getMonth();
+      let flow = this.flowByMonth.get(key);
+      if (!flow) {
+        flow = { income: 0, expense: 0 };
+        this.flowByMonth.set(key, flow);
       }
-      const d = new Date(b.date);
-      if (d.getFullYear() === year && d.getMonth() + 1 === month) {
-        if (b.type === '收入') {
-          income += b.amount;
-        } else if (b.type === '支出') {
-          expense += b.amount;
-        }
-      }
+      if (countsAsIncome(bill.type, bill.txnType)) flow.income += bill.amount;
+      else if (countsAsExpense(bill.type, bill.txnType)) flow.expense += bill.amount;
     }
-    return { income: income, expense: expense };
+  }
+
+  getMonthFlows(year: number, month: number): MonthFlows {
+    const result = this.flowByMonth.get(year * 12 + month - 1);
+    return result ?? { income: 0, expense: 0 };
   }
 
   // 近 n 个月（含本月）平均收支
@@ -1900,6 +2117,121 @@ export struct WealthTab {
     return $r('app.color.expense_red');
   }
 
+  @Computed get nextDue(): string {
+    let first: CreditAccount | undefined = undefined;
+    for (const account of this.creditAccounts) {
+      if (account.debt > 0 && account.dueDate > 0 && (!first || account.dueDate < first.dueDate)) first = account;
+    }
+    if (!first) return '';
+    return first.name + ' · ' + this.getDueDateText(first.dueDate);
+  }
+
+  @Computed get goalTotal(): number {
+    let amount = 0;
+    for (const goal of this.savingGoals) amount += goal.saved;
+    return amount;
+  }
+
+  @Computed get goalCountLabel(): string {
+    let reached = 0;
+    for (const goal of this.savingGoals) {
+      if (goal.saved >= goal.target) reached++;
+    }
+    return '已完成 ' + reached + ' / ' + this.savingGoals.length + ' 个目标';
+  }
+
+  private cashLabel(): string {
+    if (!this.planned) return '选出能用的余额，提前留好房租和还款';
+    if (this.cash.missing) return '账户已变动，请重新选择';
+    if (this.cash.days <= 0) return '已到预计到账日，请核对下一期';
+    if (this.cash.available < 0) return '预留后还差 ' + this.amountText(-this.cash.available);
+    return '可动用 ' + this.amountText(this.cash.available) + ' · 剩 ' + this.cash.days + ' 天';
+  }
+
+  // ---------- 生活费结余结转 ----------
+  // 把本期结余转为「储蓄预留」并记入存钱目标，避免下期又被当成可用生活费。
+  openCarryOverSheet(): void {
+    if (!this.planned) {
+      this.getUIContext().getPromptAction().showToast({ message: '先设置生活费计划', duration: 1500 });
+      return;
+    }
+    const amount: number = Math.round(this.cash.available * 100) / 100;
+    if (amount <= 0) {
+      this.getUIContext().getPromptAction().showToast({ message: '本期没有可结转的结余', duration: 1500 });
+      return;
+    }
+    if (this.savingGoals.length === 0) {
+      this.getUIContext().getPromptAction().showToast({ message: '先创建一个存钱目标', duration: 1500 });
+      return;
+    }
+    if (this.carrying) return;
+    const reserve = this.savingsReserve;
+    const sheetsGoals: SavingGoal[] = this.savingGoals;
+    const controller = new CustomDialogController({
+      builder: CarryOverDialog({
+        goals: sheetsGoals,
+        amount: amount,
+        days: this.cash.days,
+        onPick: (index: number, value: number) => {
+          controller.close();
+          if (index >= 0 && index < sheetsGoals.length) {
+            this.carryOverToGoal(sheetsGoals[index].id, value, reserve);
+          }
+        },
+        onCancel: () => { controller.close(); }
+      }),
+      autoCancel: true,
+      alignment: DialogAlignment.Center,
+      customStyle: true,
+      maskColor: 'rgba(0, 0, 0, 0.4)'
+    });
+    controller.open();
+  }
+
+  private async carryOverToGoal(goalId: number, amount: number, reserve: number): Promise<void> {
+    if (this.carrying || amount <= 0 || !Number.isFinite(amount)) return;
+    this.carrying = true;
+    try {
+      const prefs = await dataPreferences.getPreferences(this.context, 'bill_data');
+      const plan = readBudget(prefs.getSync(CAMPUS_PLAN_KEY, '') as string);
+      const goals = JSON.parse(prefs.getSync('saving_goals', '[]') as string) as SavingGoal[];
+      const goal = goals.find((item: SavingGoal) => item.id === goalId);
+      if (!goal || !plan.cycle.payday || plan.cycle.savings !== reserve ||
+        this.cash.missing || amount > this.cash.available) {
+        this.onPlanChanged();
+        await this.loadSavingGoals();
+        this.getUIContext().getPromptAction().showToast({ message: '计划或目标已变化，请核对后重试' });
+        return;
+      }
+      const now = Date.now();
+      const record: GoalRecord = { id: now, amount, note: '生活费结余结转', time: now };
+      plan.cycle.savings = (Math.round(reserve * 100) + Math.round(amount * 100)) / 100;
+      goal.saved = (Math.round(goal.saved * 100) + Math.round(amount * 100)) / 100;
+      goal.records = [record, ...(goal.records ?? [])];
+      await commitStrings(prefs, [
+        { key: CAMPUS_PLAN_KEY, value: JSON.stringify(plan) },
+        { key: 'saving_goals', value: JSON.stringify(goals) }
+      ]);
+      animateTo({ curve: AnimationConfig.SPRING }, () => { this.savingGoals = goals; });
+      this.onPlanChanged();
+      this.onWealthDataChanged();
+      this.getUIContext().getPromptAction().showToast({
+        message: '已结转 ¥' + amount.toFixed(2) + ' 到「' + goal.name + '」', duration: 1800
+      });
+    } catch (e) {
+      console.error('生活费结转失败', e);
+      this.getUIContext().getPromptAction().showToast({ message: '结转失败，请重试', duration: 1500 });
+    } finally {
+      this.carrying = false;
+    }
+  }
+
+  private toggleAmounts(): void {
+    this.amountVisible = !this.amountVisible;
+    this.onVisibility(this.amountVisible);
+    this.saveAmountVisible(this.amountVisible);
+  }
+
   // ---------- 存钱目标达成预测 ----------
   // 设了截止日：按剩余天数/差额提示；未设：按近3个月平均结余估算达成时间
   getGoalPrediction(goal: SavingGoal): string {
@@ -1917,12 +2249,13 @@ export struct WealthTab {
       if (days === 0) {
         return `今天截止，还差 ¥${remain.toFixed(2)}`;
       }
-      return `距截止日 ${dateStr} 还有${days}天，还差 ¥${remain.toFixed(2)}`;
+      const daily = dailyGoalAmount(goal.target, goal.saved, days);
+      return dateStr + ' 截止 · 还差 ¥' + remain.toFixed(2) + '，从今天起日均存 ¥' + daily.toFixed(2);
     }
     const avg3 = this.getRecentAvgFlows(3);
     const balance = avg3.income - avg3.expense;
     if (balance <= 0) {
-      return '近3个月无结余，建议控制支出后再攒';
+      return '近 3 个月暂无正结余，设置截止日期可按天规划';
     }
     const months = Math.ceil((goal.target - goal.saved) / balance);
     if (months <= 1) {
@@ -1988,16 +2321,12 @@ export struct WealthTab {
   }
 
   getPaletteColor(index: number): string {
-    return ASSET_PALETTE[index % ASSET_PALETTE.length];
+    return index === 0 ? this.brandMain : ASSET_PALETTE[index % ASSET_PALETTE.length];
   }
 
   // 距还款日的天数：正数未到期，0 今天，负数已逾期
   getDueDays(ts: number): number {
-    const now = new Date();
-    const nowStart = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
-    const d = new Date(ts);
-    const dueStart = new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime();
-    return Math.round((dueStart - nowStart) / 86400000);
+    return daysToGoal(new Date(this.dayStart || Date.now()), new Date(ts));
   }
 
   getDueDateText(ts: number): string {
@@ -2016,8 +2345,9 @@ export struct WealthTab {
   // ---------- 模式切换 ----------
   switchWealthMode(mode: string): void {
     if (mode === this.wealthMode) return;
-    // 滑块用 Q 弹弹簧曲线；内容横滑过渡在各自 transition 上用柔和弹簧
-    animateTo({ curve: AnimationConfig.SPRING }, () => {
+    hapticTick();
+    this.stopHealthAnimation();
+    this.getUIContext().animateTo({ curve: MotionCurves.SETTLE }, () => {
       this.wealthSignals.mode = mode;
     });
   }
@@ -2028,12 +2358,12 @@ export struct WealthTab {
       builder: FundAccountDialog({
         title: '添加资金账户',
         confirmText: '添加',
-        onConfirm: (name: string, amount: number) => {
+        onConfirm: (name: string, amount: number, type: string, initial: number) => {
           if (this.fundAccounts.some(item => item.name === name)) {
             this.getUIContext().getPromptAction().showToast({ message: '已存在同名账户', duration: 1500 });
             return;
           }
-          const account: FundAccount = { name: name, amount: amount };
+          const account: FundAccount = { name: name, amount: amount, type: type, initial: initial };
           animateTo({ curve: AnimationConfig.SPRING }, () => {
             this.fundAccounts = [...this.fundAccounts, account];
           });
@@ -2058,13 +2388,16 @@ export struct WealthTab {
         confirmText: '保存',
         inputName: item.name,
         inputAmount: item.amount.toString(),
-        onConfirm: (name: string, amount: number) => {
+        inputInitial: item.initial !== undefined ? item.initial.toString() : item.amount.toString(),
+        selectedType: item.type !== undefined ? item.type : inferAccountType(item.name),
+        onConfirm: (name: string, amount: number, type: string, initial: number) => {
           if (name !== item.name && this.fundAccounts.some(i => i.name === name)) {
             this.getUIContext().getPromptAction().showToast({ message: '已存在同名账户', duration: 1500 });
             return;
           }
           animateTo({ curve: AnimationConfig.SPRING }, () => {
-            this.fundAccounts[index] = { name: name, amount: amount };
+            this.fundAccounts[index] = { name: name, amount: amount, type: type, initial: initial,
+              archived: item.archived };
             this.fundAccounts = [...this.fundAccounts];
           });
           this.saveFundAccounts();
@@ -2078,6 +2411,39 @@ export struct WealthTab {
       maskColor: 'rgba(0, 0, 0, 0.4)'
     });
     controller.open();
+  }
+
+  // 按账单重新校准账户余额：初始余额 + 该账户的收支/转账净额
+  calibrateFundBalances(): void {
+    if (this.fundAccounts.length === 0) return;
+    const net = accountNetCents(this.bills);
+    let changed: number = 0;
+    const next: FundAccount[] = this.fundAccounts.map((item: FundAccount): FundAccount => {
+      const base: number = item.initial !== undefined ? item.initial : item.amount;
+      const value: number = (Math.round(base * 100) + (net.get(item.name) ?? 0)) / 100;
+      if (Math.abs(value - item.amount) > 0.005) changed++;
+      return { name: item.name, amount: value, type: item.type, initial: base, archived: item.archived };
+    });
+    animateTo({ curve: AnimationConfig.SPRING }, () => {
+      this.fundAccounts = next;
+    });
+    this.saveFundAccounts();
+    this.getUIContext().getPromptAction().showToast({
+      message: changed > 0 ? `已校准 ${changed} 个账户余额` : '余额与账单一致，无需校准', duration: 1800
+    });
+  }
+
+  confirmCalibrate(): void {
+    this.getUIContext().getPromptAction().showDialog({
+      title: '按账单校准余额',
+      message: '将以「初始余额 + 账单变动」重算各资金账户余额。若初始余额填得不准，结果可能与当前不同。',
+      buttons: [
+        { text: '取消', color: $r('app.color.text_secondary') },
+        { text: '校准', color: this.brandMain }
+      ]
+    }).then((result) => {
+      if (result.index === 1) this.calibrateFundBalances();
+    }).catch(() => {});
   }
 
   deleteFundAccount(index: number): void {
@@ -2178,11 +2544,17 @@ export struct WealthTab {
   }
 
   // ---------- 存钱目标：增删改 ----------
-  openGoalAddDialog(): void {
+  openGoalAddDialog(example: string = '', amount: number = 0, days: number = 0): void {
+    const end = new Date();
+    end.setHours(0, 0, 0, 0);
+    end.setDate(end.getDate() + days - 1);
     const controller = new CustomDialogController({
       builder: SavingGoalDialog({
         title: '添加存钱目标',
-        confirmText: '添加',
+        inputName: example,
+        inputTarget: amount > 0 ? amount.toString() : '',
+        deadline: days > 0 ? end.getTime() : 0,
+        confirmText: '创建目标',
         onConfirm: (name: string, target: number, saved: number, deadline: number) => {
           if (this.savingGoals.some(item => item.name === name)) {
             this.getUIContext().getPromptAction().showToast({ message: '已存在同名目标', duration: 1500 });
@@ -2273,23 +2645,8 @@ export struct WealthTab {
   // ---------- 复用 UI ----------
   @Builder
   AddChip(onTap: () => void) {
-    Text('+ 添加')
-      .fontSize(13)
-      .fontWeight(FontWeight.Medium)
-      .fontColor(this.brandMain)
-      .padding({ left: 10, right: 10, top: 5, bottom: 5 })
-      .backgroundColor($r('app.color.category_btn_bg'))
-      .borderRadius(8)
-      .scale({ x: this.pressedChipKey === 'add_chip' ? 0.88 : 1, y: this.pressedChipKey === 'add_chip' ? 0.88 : 1 })
-      .animation({ curve: MotionCurves.PRESS })
-      .onTouch((event: TouchEvent) => {
-        if (event.type === TouchType.Down) {
-          this.pressedChipKey = 'add_chip';
-        } else if (event.type === TouchType.Up || event.type === TouchType.Cancel) {
-          this.pressedChipKey = '';
-        }
-      })
-      .onClick(() => { onTap(); })
+    AppChip({ label: '+ 添加', chipHeight: 30, chipRadius: 8, labelColor: this.brandMain,
+      marginRight: 0, marginBottom: 0, onTap: () => { onTap(); } })
   }
 
   @Builder
@@ -2308,42 +2665,39 @@ export struct WealthTab {
     .backgroundColor(color)
   }
 
+  // 带类型的账户图标：现金/银行卡/微信/支付宝/校园卡/饭卡/储蓄
+  @Builder
+  AccountTypeIcon(type: string) {
+    Column() {
+      SymbolGlyph(accountTypeIcon(type))
+        .fontSize(19)
+        .fontColor([this.brandMain])
+    }
+    .width(36)
+    .height(36)
+    .borderRadius(18)
+    .justifyContent(FlexAlign.Center)
+    .alignItems(HorizontalAlign.Center)
+    .backgroundColor($r('app.color.category_btn_bg'))
+  }
+
   @Builder
   RowActionIcons(onEdit: () => void, onDelete: () => void) {
-    Image($r('sys.media.ohos_ic_public_edit'))
-      .width(20)
-      .height(20)
-      .fillColor(this.brandMain)
-      .onClick(() => { onEdit(); })
-      .margin({ left: 8 })
-
-    Image($r('sys.media.ohos_ic_public_remove'))
-      .width(20)
-      .height(20)
-      .fillColor($r('app.color.expense_red'))
-      .onClick(() => { onDelete(); })
-      .margin({ left: 8 })
+    Stack() {
+      SymbolGlyph($r('sys.symbol.ellipsis_circle')).fontSize(20).fontColor([$r('app.color.text_secondary')])
+    }.width(44).height(44).accessibilityText('编辑或删除')
+      .attributeModifier(PRESS_FEEDBACK)
+      .bindMenu([
+        { value: '编辑', action: () => { onEdit(); } },
+        { value: '删除', action: () => { onDelete(); } }
+      ], this.actionMenu)
   }
 
   // ---------- 资产规划卡片 ----------
   @Builder
   LedgerChip(id: number, name: string) {
-    Text(name)
-      .fontSize(12)
-      .fontColor(this.selectedLedgerId === id ? $r('app.color.text_white') : $r('app.color.text_secondary'))
-      .padding({ left: 12, right: 12, top: 6, bottom: 6 })
-      .backgroundColor(this.selectedLedgerId === id ? this.brandMain : $r('app.color.category_btn_bg'))
-      .borderRadius(14)
-      .scale({ x: this.pressedChipKey === ('ledger_' + id) ? 0.88 : 1, y: this.pressedChipKey === ('ledger_' + id) ? 0.88 : 1 })
-      .animation({ curve: MotionCurves.PRESS })
-      .onTouch((event: TouchEvent) => {
-        if (event.type === TouchType.Down) {
-          this.pressedChipKey = 'ledger_' + id;
-        } else if (event.type === TouchType.Up || event.type === TouchType.Cancel) {
-          this.pressedChipKey = '';
-        }
-      })
-      .onClick(() => { this.selectLedger(id); })
+    AppChip({ label: name, selected: this.selectedLedgerId === id, brandMain: this.brandMain,
+      marginRight: 0, marginBottom: 0, onTap: () => { this.selectLedger(id); } })
   }
 
   @Builder
@@ -2355,10 +2709,8 @@ export struct WealthTab {
           .fontWeight(FontWeight.Medium)
           .fontColor($r('app.color.text_primary'))
         Blank()
-        Image($r('sys.media.ohos_ic_public_edit'))
-          .width(18)
-          .height(18)
-          .fillColor(this.brandMain)
+        SymbolGlyph($r('sys.symbol.square_and_pencil')).fontSize(18).fontColor([this.brandMain])
+          .accessibilityText('编辑')
           .margin({ right: 10 })
           .onClick(() => { this.openProfileDialog(); })
         Text(this.healthResult.grade)
@@ -2444,8 +2796,8 @@ export struct WealthTab {
             .width('100%')
             .padding({ top: 5, bottom: 5 })
             .transition(TransitionEffect.OPACITY
-              .combine(TransitionEffect.translate({ x: 26 }))
-              .animation({ delay: index * 80, curve: AnimationConfig.SPRING_SOFT }))
+              .animation({ delay: staggerDelay(index, 80), curve: AnimationConfig.SPRING_SOFT })
+              .combine(TransitionEffect.translate({ x: 26 })))
           }, (item: HealthItem) => item.name + '_' + item.valueText + '_' + item.score.toString())
         }
         .layoutWeight(1)
@@ -2468,8 +2820,8 @@ export struct WealthTab {
               .fontColor($r('app.color.text_secondary'))
               .margin({ top: 3, bottom: 3 })
               .transition(TransitionEffect.OPACITY
-                .combine(TransitionEffect.translate({ y: 10 }))
-                .animation({ duration: 300, curve: Curve.EaseOut }))
+                .animation({ duration: 300, curve: Curve.EaseOut })
+                .combine(TransitionEffect.translate({ y: 10 })))
           }, (tip: string) => tip)
         }
         .alignItems(HorizontalAlign.Start)
@@ -2543,7 +2895,7 @@ export struct WealthTab {
               }
               .width('100%')
               .padding({ top: 4, bottom: 4 })
-            }, (item: FundAccount) => item.name + '_' + item.amount.toFixed(2))
+            }, (item: FundAccount) => item.name + '_' + item.type + '_' + item.amount.toFixed(2))
           }
           .layoutWeight(1)
           .margin({ left: 16 })
@@ -2622,6 +2974,610 @@ export struct WealthTab {
       .objectFit(ImageFit.Fill)
   }
 
+  @Builder
+  VisibilityButton() {
+    SymbolGlyph(this.amountVisible ? $r('sys.symbol.eye') : $r('sys.symbol.eye_slash'))
+      .fontSize(21).fontColor([this.brandMain]).padding(9)
+      .accessibilityText(this.amountVisible ? '隐藏金额' : '显示金额')
+      .onClick(() => { this.toggleAmounts(); })
+  }
+
+  @Builder
+  BalancePanel() {
+    Column({ space: 12 }) {
+      Row() {
+        Text('净资产').fontSize(15).fontColor($r('app.color.text_secondary'))
+        Blank()
+        this.VisibilityButton()
+      }.width('100%')
+      Text(this.amountText(this.getNetAsset())).fontSize(34).fontWeight(FontWeight.Bold)
+        .minFontSize(18).maxFontSize(34).maxLines(1).fontColor($r('app.color.text_primary'))
+      Divider().color($r('app.color.border_color'))
+      Row({ space: 12 }) {
+        Column({ space: 5 }) {
+          Text('总资产').fontSize(13).fontColor($r('app.color.text_secondary'))
+          Text(this.amountText(this.getFundTotal())).fontSize(19).fontWeight(FontWeight.Medium)
+            .minFontSize(11).maxFontSize(19).maxLines(1).fontColor($r('app.color.text_primary'))
+        }.layoutWeight(1).alignItems(HorizontalAlign.Start)
+        Column({ space: 5 }) {
+          Text('总负债').fontSize(13).fontColor($r('app.color.text_secondary'))
+          Text(this.amountText(this.getTotalDebt())).fontSize(19).fontWeight(FontWeight.Medium)
+            .minFontSize(11).maxFontSize(19).maxLines(1).fontColor($r('app.color.text_primary'))
+        }.layoutWeight(1).alignItems(HorizontalAlign.Start)
+      }.width('100%')
+      if (this.nextDue.length > 0) {
+        Text(this.nextDue).fontSize(13).fontColor($r('app.color.expense_tag_text')).maxLines(2)
+          .textOverflow({ overflow: TextOverflow.Ellipsis })
+      }
+    }
+    .alignItems(HorizontalAlign.Start).width('100%').padding(20).borderRadius(24)
+    .backgroundColor($r('app.color.card_bg'))
+    .margin({ bottom: 14 })
+
+    Row({ space: 12 }) {
+      SymbolGlyph($r('sys.symbol.calendar')).fontSize(21).fontColor([this.brandMain])
+      Column({ space: 4 }) {
+        Text('到账前生活费').fontSize(16).fontWeight(FontWeight.Bold).fontColor($r('app.color.text_primary'))
+        Text(this.cashLabel()).fontSize(14).fontColor($r('app.color.text_secondary'))
+      }.layoutWeight(1).alignItems(HorizontalAlign.Start)
+      SymbolGlyph($r('sys.symbol.chevron_right')).fontSize(15).fontColor([$r('app.color.text_secondary')])
+    }.width('100%').padding(16).borderRadius(18).backgroundColor($r('app.color.card_bg'))
+      .margin({ bottom: 12 }).accessibilityGroup(true).accessibilityDescription('管理生活费计划')
+      .onClick(() => { this.openPlan(); })
+
+    // 本期结余 → 结转存钱目标（只在有计划且仍有可用余额时出现）
+    if (this.planned && !this.cash.missing && this.cash.available > 0 && this.savingGoals.length > 0) {
+      Row({ space: 8 }) {
+        SymbolGlyph($r('sys.symbol.arrow_left_arrow_right')).fontSize(18).fontColor([this.brandMain])
+        Column({ space: 2 }) {
+          Text('结余结转').fontSize(14).fontWeight(FontWeight.Medium).fontColor($r('app.color.text_primary'))
+          Text('可结转 ' + this.amountText(this.cash.available) + ' 到存钱目标')
+            .fontSize(12).fontColor($r('app.color.text_secondary'))
+        }.layoutWeight(1).alignItems(HorizontalAlign.Start)
+        Text('去结转').fontSize(13).fontColor(this.brandMain)
+      }
+      .width('100%')
+      .padding({ left: 16, right: 16, top: 12, bottom: 12 })
+      .borderRadius(14)
+      .backgroundColor($r('app.color.category_btn_bg'))
+      .margin({ bottom: 12 })
+      .accessibilityGroup(true)
+      .accessibilityDescription('把本期生活费结余转入存钱目标')
+      .onClick(() => { this.openCarryOverSheet(); })
+    }
+  }
+
+  @Builder
+  WalletAccounts() {
+    // 卡片 2：资金账户
+    Column() {
+      Row() {
+        // 总额与标题按整项换行，让右侧的校准、添加操作始终留在卡片内。
+        Flex({ wrap: FlexWrap.Wrap, alignItems: ItemAlign.Center, justifyContent: FlexAlign.SpaceBetween }) {
+          Text('资金账户')
+            .fontSize(17).fontWeight(FontWeight.Medium)
+            .fontColor($r('app.color.text_primary')).margin({ right: 8 })
+          Text(this.amountText(this.getFundTotal()))
+            .fontSize(14).minFontSize(10).maxFontSize(14).maxLines(1)
+            .fontColor($r('app.color.text_secondary'))
+        }.layoutWeight(1).margin({ right: 10 })
+        if (this.fundAccounts.length > 0) {
+          Text('校准')
+            .fontSize(12)
+            .fontColor($r('app.color.text_secondary'))
+            .margin({ right: 10 })
+            .accessibilityText('按账单校准余额')
+            .onClick(() => { this.confirmCalibrate(); })
+        }
+        this.AddChip(() => { this.openFundAddDialog(); })
+      }
+      .width('100%')
+      .margin({ bottom: 4 })
+
+      if (this.fundAccounts.length === 0) {
+        Column() {
+          Text('暂无资金账户')
+            .fontSize(14)
+            .fontColor($r('app.color.text_secondary'))
+          Text('把校园卡、微信或银行卡余额加进来')
+            .fontSize(12)
+            .fontColor($r('app.color.text_secondary'))
+            .margin({ top: 4 })
+        }
+        .width('100%')
+        .alignItems(HorizontalAlign.Center)
+        .padding({ top: 20, bottom: 20 })
+      } else {
+        ForEach(this.fundAccounts, (item: FundAccount, index: number) => {
+          Row() {
+            this.AccountTypeIcon(item.type !== undefined ? item.type : inferAccountType(item.name))
+
+            Column() {
+              Text(item.name)
+                .fontSize(15)
+                .fontColor($r('app.color.text_primary'))
+              if (item.amount < 0 && this.amountVisible) {
+                Text('负余额 · 请核对初始余额').fontSize(12).fontColor($r('app.color.text_secondary'))
+                  .margin({ top: 2 })
+              } else if (item.name !== accountTypeLabel(item.type ?? inferAccountType(item.name))) {
+                Text(accountTypeLabel(item.type ?? inferAccountType(item.name))).fontSize(12)
+                  .fontColor($r('app.color.text_secondary')).margin({ top: 2 })
+              }
+            }
+            .alignItems(HorizontalAlign.Start)
+            .margin({ left: 12 })
+            .layoutWeight(1)
+
+            Text(this.amountText(item.amount))
+              .fontSize(15).minFontSize(10).maxFontSize(15).maxLines(1)
+              .constraintSize({ maxWidth: '46%' })
+              .fontWeight(FontWeight.Medium)
+              .fontColor($r('app.color.text_primary'))
+              .margin({ right: 8 })
+
+            this.RowActionIcons(
+              () => { this.openFundEditDialog(index); },
+              () => { this.deleteFundAccount(index); }
+            )
+          }
+          .width('100%')
+          .padding({ top: 10, bottom: 10 })
+        }, (item: FundAccount) => item.name + '_' + item.type + '_' + item.amount.toFixed(2))
+      }
+    }
+    .width('100%')
+    .padding(16)
+    .backgroundColor($r('app.color.card_bg'))
+    .borderRadius(18)
+    .shadow({ radius: 20, color: $r('app.color.shadow_color'), offsetX: 0, offsetY: 8 }).border({ width: 1, color: $r('app.color.border_color') })
+    .margin({ bottom: 12 })
+
+
+
+    // 卡片 3：信用账户
+    Column() {
+      Row() {
+        Text('信用账户')
+          .fontSize(17)
+          .fontWeight(FontWeight.Medium)
+          .fontColor($r('app.color.text_primary'))
+        Blank()
+        this.AddChip(() => { this.openCreditAddDialog(); })
+      }
+      .width('100%')
+      .margin({ bottom: 4 })
+
+      if (this.creditAccounts.length === 0) {
+        Column() {
+          Text('暂无信用账户')
+            .fontSize(14)
+            .fontColor($r('app.color.text_secondary'))
+          Text('有待还款项时，可在这里记录金额和还款日')
+            .fontSize(12)
+            .fontColor($r('app.color.text_secondary'))
+            .margin({ top: 4 })
+        }
+        .width('100%')
+        .alignItems(HorizontalAlign.Center)
+        .padding({ top: 20, bottom: 20 })
+      } else {
+        ForEach(this.creditAccounts, (item: CreditAccount, index: number) => {
+          Row() {
+            this.AccountAvatar(item.name, this.getPaletteColor(index))
+
+            Column() {
+              Text(item.name)
+                .fontSize(15)
+                .fontColor($r('app.color.text_primary'))
+              if (item.dueDate > 0) {
+                Text(this.getDueDateText(item.dueDate))
+                  .fontSize(12)
+                  .fontColor(this.getDueDays(item.dueDate) < 0 ?
+                  $r('app.color.expense_red') : $r('app.color.text_secondary'))
+                  .margin({ top: 2 })
+              }
+            }
+            .alignItems(HorizontalAlign.Start)
+            .margin({ left: 12 })
+            .layoutWeight(1)
+
+            Text(this.amountText(item.debt))
+              .fontSize(15).minFontSize(10).maxFontSize(15).maxLines(1)
+              .constraintSize({ maxWidth: '46%' })
+              .fontWeight(FontWeight.Medium)
+              .fontColor($r('app.color.expense_red'))
+              .margin({ right: 8 })
+
+            this.RowActionIcons(
+              () => { this.openCreditEditDialog(index); },
+              () => { this.deleteCreditAccount(index); }
+            )
+          }
+          .width('100%')
+          .padding({ top: 10, bottom: 10 })
+        }, (item: CreditAccount) =>
+        item.id.toString() + '_' + item.name + '_' + item.debt.toFixed(2) + '_' + item.dueDate.toString())
+
+        Divider()
+          .color($r('app.color.border_color'))
+          .margin({ top: 6, bottom: 6 })
+
+        Row() {
+          Text('合计欠款')
+            .fontSize(13)
+            .fontColor($r('app.color.text_secondary'))
+          Blank()
+          Text(this.amountText(this.getTotalDebt()))
+            .fontSize(15)
+            .fontWeight(FontWeight.Bold)
+            .fontColor($r('app.color.expense_red'))
+        }
+        .width('100%')
+      }
+    }
+    .width('100%')
+    .padding(16)
+    .backgroundColor($r('app.color.card_bg'))
+    .borderRadius(18)
+    .shadow({ radius: 20, color: $r('app.color.shadow_color'), offsetX: 0, offsetY: 8 }).border({ width: 1, color: $r('app.color.border_color') })
+    .margin({ bottom: 12 })
+  }
+
+  @Builder
+  GoalExample(label: string, icon: Resource, amount: number, days: number) {
+    Row({ space: 12 }) {
+      Stack() {
+        SymbolGlyph(icon).fontSize(21).fontColor([this.brandMain])
+      }.width(40).height(40).borderRadius(14).backgroundColor(this.brandTint)
+      Column({ space: 3 }) {
+        Text(label).fontSize(16).fontWeight(FontWeight.Medium).fontColor($r('app.color.text_primary'))
+        Text(days + ' 天存 ¥' + amount).fontSize(13).fontColor($r('app.color.text_secondary'))
+      }.layoutWeight(1).alignItems(HorizontalAlign.Start)
+      Text('每天 ¥' + dailyGoalAmount(amount, 0, days - 1)).fontSize(15)
+        .fontWeight(FontWeight.Medium).fontColor(this.brandMain)
+      SymbolGlyph($r('sys.symbol.chevron_right')).fontSize(14).fontColor([$r('app.color.text_secondary')])
+    }.width('100%').constraintSize({ minHeight: 64 }).padding({ top: 8, bottom: 8 })
+      .accessibilityGroup(true).accessibilityDescription('打开示例，金额和日期都可以修改')
+      .attributeModifier(PRESS_FEEDBACK)
+      .onClick(() => { this.openGoalAddDialog(label, amount, days); })
+  }
+
+  @Builder
+  GoalPanel() {
+    Column({ space: 8 }) {
+      Row() {
+        Text('目标已存合计').fontSize(15).fontColor($r('app.color.text_secondary'))
+        Blank()
+        this.VisibilityButton()
+      }.width('100%')
+      Text(this.amountText(this.goalTotal)).fontSize(34).fontWeight(FontWeight.Bold)
+        .minFontSize(18).maxFontSize(34).maxLines(1).fontColor($r('app.color.text_primary'))
+      Text(this.savingGoals.length ? this.goalCountLabel : '设个目标，把想做的事分到每一天')
+        .fontSize(14).fontColor($r('app.color.text_secondary'))
+    }
+    .alignItems(HorizontalAlign.Start).width('100%').padding(20).borderRadius(24)
+    .backgroundColor($r('app.color.card_bg'))
+    .margin({ bottom: 16 })
+    // 目标列表标题
+    Row() {
+      Text('存钱目标')
+        .fontSize(17)
+        .fontWeight(FontWeight.Medium)
+        .fontColor($r('app.color.text_primary'))
+        .overlay(this.SquiggleDeco(), { align: Alignment.Bottom, offset: { x: 0, y: 5 } })
+      Blank()
+      Row() {
+        HandIcon({ name: 'target', iconSize: 13 })
+        Text('发起挑战')
+          .fontSize(13)
+          .fontWeight(FontWeight.Medium)
+          .fontColor($r('app.color.income_gold'))
+          .margin({ left: 3 })
+      }
+      .alignItems(VerticalAlign.Center)
+      .padding({ left: 10, right: 10, top: 5, bottom: 5 })
+      .backgroundColor($r('app.color.category_btn_bg'))
+      .borderRadius(8)
+      .margin({ right: 8 })
+      .scale({ x: this.pressedChipKey === 'challenge' ? 0.9 : 1, y: this.pressedChipKey === 'challenge' ? 0.9 : 1 })
+      .animation({ curve: MotionCurves.PRESS })
+      .onTouch((event: TouchEvent) => {
+        if (event.type === TouchType.Down) {
+          this.pressedChipKey = 'challenge';
+        } else if (event.type === TouchType.Up || event.type === TouchType.Cancel) {
+          this.pressedChipKey = '';
+        }
+      })
+      .onClick(() => { this.openChallengeDialog(); })
+      this.AddChip(() => { this.openGoalAddDialog(); })
+    }
+    .width('100%')
+    .margin({ bottom: 12 })
+
+    if (this.savingGoals.length === 0) {
+      Column() {
+        Text('选个示例，金额和日期都可以改').fontSize(14).fontColor($r('app.color.text_secondary'))
+          .alignSelf(ItemAlign.Start).margin({ bottom: 8 })
+        this.GoalExample('回家车票', $r('sys.symbol.car'), 240, 30)
+        Divider().color($r('app.color.border_color'))
+        this.GoalExample('考证报名', $r('sys.symbol.graduationcap'), 360, 60)
+        Divider().color($r('app.color.border_color'))
+        this.GoalExample('毕业旅行', $r('sys.symbol.flag_checkered'), 1200, 120)
+        Button('自定义目标').fontSize(15).height(44).width('100%')
+          .backgroundColor(this.brandSignals.deep).fontColor(Color.White)
+          .margin({ top: 12 }).onClick(() => { this.openGoalAddDialog(); })
+      }.width('100%').padding(18).backgroundColor($r('app.color.card_bg')).borderRadius(20)
+        .margin({ bottom: 12 })
+    } else {
+      // 每个存钱目标一张独立小卡片：点击卡片进入目标详情页（旅程/存入/日记）
+      ForEach(this.savingGoals, (item: SavingGoal, index: number) => {
+        Column() {
+          Row() {
+            Text(item.name)
+              .fontSize(16)
+              .fontWeight(FontWeight.Medium)
+              .fontColor($r('app.color.text_primary'))
+            if (item.challengeType && getChallengeTemplate(item.challengeType)) {
+              Row() {
+                HandIcon({ name: 'target', iconSize: 11 })
+                Text('挑战')
+                  .fontSize(10)
+                  .fontWeight(FontWeight.Medium)
+                  .fontColor($r('app.color.income_gold'))
+                  .margin({ left: 2 })
+              }
+              .alignItems(VerticalAlign.Center)
+              .padding({ left: 6, right: 6, top: 2, bottom: 2 })
+              .backgroundColor($r('app.color.category_btn_bg'))
+              .borderRadius(8)
+              .margin({ left: 6 })
+            }
+            Blank()
+            Text(this.getGoalPercent(item.saved, item.target) + '%')
+              .fontSize(13)
+              .fontWeight(FontWeight.Medium)
+              .fontColor(this.getGoalPercent(item.saved, item.target) >= 100 ?
+              $r('app.color.income_gold') : this.brandMain)
+          }
+          .width('100%')
+
+          Progress({
+            value: this.getGoalPercent(item.saved, item.target),
+            total: 100,
+            type: ProgressType.Linear
+          })
+            .width('100%')
+            .height(8)
+            .color(this.getGoalPercent(item.saved, item.target) >= 100 ?
+            $r('app.color.income_gold') : this.brandMain)
+            .margin({ top: 10 })
+
+          // 达成预测：按近3个月平均结余估算
+          Text(this.amountVisible ? this.getGoalPrediction(item) : '金额已隐藏')
+            .fontSize(12)
+            .fontColor(this.getGoalPredictionColor(item))
+            .margin({ top: 8 })
+
+          Row() {
+            Column() {
+              Text('已存入')
+                .fontSize(12)
+                .fontColor($r('app.color.text_secondary'))
+              Text(this.amountVisible ? '¥' + this.formatAmount(item.saved) : '¥****')
+                .fontSize(16)
+                .fontWeight(FontWeight.Bold)
+                .fontColor($r('app.color.income_gold'))
+                .margin({ top: 2 })
+            }
+            .alignItems(HorizontalAlign.Start)
+            .layoutWeight(1)
+
+            Column() {
+              Text('目标总额')
+                .fontSize(12)
+                .fontColor($r('app.color.text_secondary'))
+              Text(this.amountVisible ? '¥' + this.formatAmount(item.target) : '¥****')
+                .fontSize(16)
+                .fontWeight(FontWeight.Bold)
+                .fontColor($r('app.color.text_primary'))
+                .margin({ top: 2 })
+            }
+            .alignItems(HorizontalAlign.End)
+
+            this.RowActionIcons(
+              () => { this.openGoalEditDialog(index); },
+              () => { this.deleteSavingGoal(index); }
+            )
+          }
+          .width('100%')
+          .margin({ top: 12 })
+          .alignItems(VerticalAlign.Top)
+        }
+        .width('100%')
+        .padding(16)
+        .backgroundColor($r('app.color.card_bg'))
+        .borderRadius(18)
+        .shadow({ radius: 20, color: $r('app.color.shadow_color'), offsetX: 0, offsetY: 8 }).border({ width: 1, color: $r('app.color.border_color') })
+        .margin({ bottom: 12 })
+        .onClick(() => { this.openGoalDetail(item); })
+      }, (item: SavingGoal) =>
+      item.id.toString() + '_' + item.name + '_' + item.deadline + '_' + item.saved.toFixed(2) + '_' + item.target.toFixed(2))
+    }
+  }
+
+  @Builder
+  EarningEntry() {
+    Row({ space: 12 }) {
+      Stack() {
+        HandIcon({ name: 'hourglass', iconSize: 22 })
+      }.width(42).height(42).backgroundColor(this.brandTint).borderRadius(14)
+      Column({ space: 4 }) {
+        Text('赚钱计时').fontSize(16).fontWeight(FontWeight.Medium).fontColor($r('app.color.text_primary'))
+        Text('填入时薪，看看这次兼职赚了多少').fontSize(13).fontColor($r('app.color.text_secondary'))
+      }.alignItems(HorizontalAlign.Start).layoutWeight(1)
+      SymbolGlyph($r('sys.symbol.chevron_right')).fontSize(16).fontColor([$r('app.color.text_secondary')])
+    }.width('100%').padding(18).backgroundColor($r('app.color.card_bg')).borderRadius(20)
+      .margin({ top: 4, bottom: 12 }).accessibilityGroup(true).attributeModifier(PRESS_FEEDBACK)
+      .onClick(() => { this.navPathStack.pushPathByName('EarningTimerPage', undefined); })
+  }
+
+  @Builder
+  WishPanel() {
+    // ===== 愿望清单（30 天冷静期） =====
+    Row() {
+      Text('愿望清单')
+        .fontSize(17)
+        .fontWeight(FontWeight.Medium)
+        .fontColor($r('app.color.text_primary'))
+      Text(`想买的先冷静 ${WISH_COOLING_DAYS} 天`)
+        .fontSize(11)
+        .fontColor($r('app.color.text_secondary'))
+        .margin({ left: 8 })
+      Blank()
+      this.AddChip(() => { this.openWishAddDialog(); })
+    }
+    .width('100%')
+    .margin({ top: 4, bottom: 12 })
+
+    if (this.wishes.length === 0) {
+      Column({ space: 10 }) {
+        SymbolGlyph($r('sys.symbol.heart')).fontSize(30).fontColor([this.brandMain])
+        Text('想买的东西，先记下来').fontSize(17).fontWeight(FontWeight.Medium)
+          .fontColor($r('app.color.text_primary'))
+        Text('冷静期结束后，再决定要不要把它转成存钱目标。')
+          .fontSize(14).lineHeight(22).textAlign(TextAlign.Center).fontColor($r('app.color.text_secondary'))
+        Button('添加愿望').height(44).fontSize(15).fontColor(this.brandMain)
+          .backgroundColor(this.brandTint).margin({ top: 6 }).onClick(() => { this.openWishAddDialog(); })
+      }.width('100%').padding({ top: 26, bottom: 26, left: 20, right: 20 })
+        .backgroundColor($r('app.color.card_bg')).borderRadius(20).margin({ bottom: 12 })
+    } else {
+      ForEach(this.wishes, (item: WishItem, index: number) => {
+        Column() {
+          Row() {
+            HandIcon({ name: item.status === 'cooling' ? 'ice' : 'heart', iconSize: 20 })
+            Column() {
+              Text(item.name)
+                .fontSize(15)
+                .fontWeight(FontWeight.Medium)
+                .fontColor($r('app.color.text_primary'))
+              if (item.status === 'cooling') {
+                Text(wishCoolingRemain(item) > 0 ?
+                  `冷静期还剩 ${wishCoolingRemain(item)} 天` : '冷静期已满，该做决定了')
+                  .fontSize(12)
+                  .fontColor(wishCoolingRemain(item) > 0 ?
+                  $r('app.color.text_secondary') : $r('app.color.budget_orange'))
+                  .margin({ top: 3 })
+              } else {
+                Text('冷静期满，还想买 ✓')
+                  .fontSize(12)
+                  .fontColor($r('app.color.expense_red'))
+                  .margin({ top: 3 })
+              }
+            }
+            .alignItems(HorizontalAlign.Start)
+            .layoutWeight(1)
+            .margin({ left: 10 })
+
+            Text(this.amountVisible ? '¥' + this.formatAmount(item.price) : '¥****')
+              .fontSize(15)
+              .fontWeight(FontWeight.Bold)
+              .fontColor($r('app.color.text_primary'))
+          }
+          .width('100%')
+
+          if (item.status === 'cooling') {
+            Progress({
+              value: WISH_COOLING_DAYS - wishCoolingRemain(item),
+              total: WISH_COOLING_DAYS,
+              type: ProgressType.Linear
+            })
+              .width('100%')
+              .height(5)
+              .borderRadius(3)
+              .color(wishCoolingRemain(item) > 0 ?
+              this.brandMain : $r('app.color.budget_orange'))
+              .margin({ top: 10 })
+
+            if (wishCoolingRemain(item) === 0) {
+              Row() {
+                Blank()
+                Text('做决定')
+                  .fontSize(13)
+                  .fontWeight(FontWeight.Bold)
+                  .fontColor($r('app.color.text_white'))
+                  .backgroundColor($r('app.color.budget_orange'))
+                  .borderRadius(15)
+                  .padding({ left: 16, right: 16, top: 6, bottom: 6 })
+                  .margin({ top: 10 })
+                  .scale({ x: this.pressedChipKey === ('decide_' + index) ? 0.9 : 1, y: this.pressedChipKey === ('decide_' + index) ? 0.9 : 1 })
+                  .animation({ curve: MotionCurves.PRESS })
+                  .onTouch((event: TouchEvent) => {
+                    if (event.type === TouchType.Down) {
+                      this.pressedChipKey = 'decide_' + index;
+                    } else if (event.type === TouchType.Up || event.type === TouchType.Cancel) {
+                      this.pressedChipKey = '';
+                    }
+                  })
+                  .onClick(() => { this.onWishDecide(index); })
+              }
+              .width('100%')
+            }
+          } else {
+            Row() {
+              Blank()
+               Text('转存钱目标')
+                 .fontSize(13)
+                 .fontWeight(FontWeight.Medium)
+                 .fontColor($r('app.color.income_gold'))
+                 .padding({ left: 12, right: 12, top: 6, bottom: 6 })
+                 .backgroundColor($r('app.color.category_btn_bg'))
+                 .borderRadius(15)
+                 .scale({ x: this.pressedChipKey === ('convert_' + index) ? 0.9 : 1, y: this.pressedChipKey === ('convert_' + index) ? 0.9 : 1 })
+                 .animation({ curve: MotionCurves.PRESS })
+                 .onTouch((event: TouchEvent) => {
+                   if (event.type === TouchType.Down) {
+                     this.pressedChipKey = 'convert_' + index;
+                   } else if (event.type === TouchType.Up || event.type === TouchType.Cancel) {
+                     this.pressedChipKey = '';
+                   }
+                 })
+                 .onClick(() => { this.dropWish(index, true); })
+               Text('移除')
+                 .fontSize(13)
+                 .fontColor($r('app.color.text_secondary'))
+                 .padding({ left: 12, right: 12, top: 6, bottom: 6 })
+                 .margin({ left: 8 })
+                 .scale({ x: this.pressedChipKey === ('remove_' + index) ? 0.9 : 1, y: this.pressedChipKey === ('remove_' + index) ? 0.9 : 1 })
+                 .animation({ curve: MotionCurves.PRESS })
+                 .onTouch((event: TouchEvent) => {
+                   if (event.type === TouchType.Down) {
+                     this.pressedChipKey = 'remove_' + index;
+                   } else if (event.type === TouchType.Up || event.type === TouchType.Cancel) {
+                     this.pressedChipKey = '';
+                   }
+                 })
+                 .onClick(() => { this.dropWish(index, false); })
+            }
+            .width('100%')
+            .margin({ top: 10 })
+          }
+        }
+        .width('100%')
+        .padding(16)
+        .backgroundColor($r('app.color.card_bg'))
+        .borderRadius(18)
+        .shadow({ radius: 20, color: $r('app.color.shadow_color'), offsetX: 0, offsetY: 8 }).border({ width: 1, color: $r('app.color.border_color') })
+        .margin({ bottom: 12 })
+        .onClick(() => {
+          if (item.status === 'cooling' && wishCoolingRemain(item) === 0) {
+            this.onWishDecide(index);
+          }
+        })
+      }, (item: WishItem) =>
+      item.id.toString() + '_' + item.status + '_' + wishCoolingRemain(item).toString())
+    }
+  }
+
   build() {
     Column() {
       // 顶部玻璃栏：初始全透明，随内容滚动渐显毛玻璃+发丝线（系统应用式透明过渡）
@@ -2636,74 +3592,24 @@ export struct WealthTab {
 
       // 标题栏 + 模式切换
       Row() {
-        Text('财富')
-          .fontSize(28)
+        Text(this.wealthMode === 'asset' ? '我的资产' : '存钱计划')
+          .fontSize(24)
           .fontWeight(FontWeight.Bold)
           .fontColor($r('app.color.text_primary'))
         Blank()
 
-        // 资产 / 存钱 模式切换（选中底色滑动过渡）
-        Row() {
-          Stack({ alignContent: Alignment.Start }) {
-            Column()
-              .width(56)
-              .height(36)
-              .borderRadius(18)
-              .backgroundColor($r('app.color.category_btn_bg'))
-              .offset({ x: this.wealthMode === 'asset' ? 0 : 56 })
-
-            Row() {
-              Row() {
-                Text('资产')
-                  .fontSize(14)
-                  .fontWeight(FontWeight.Medium)
-                  .fontColor(this.wealthMode === 'asset' ?
-                  this.brandMain : $r('app.color.text_secondary'))
-              }
-              .width(56)
-              .height(36)
-              .justifyContent(FlexAlign.Center)
-              .scale({ x: this.pressedChipKey === 'mode_asset' ? 0.9 : 1, y: this.pressedChipKey === 'mode_asset' ? 0.9 : 1 })
-              .animation({ curve: MotionCurves.PRESS })
-              .onTouch((event: TouchEvent) => {
-                if (event.type === TouchType.Down) {
-                  this.pressedChipKey = 'mode_asset';
-                } else if (event.type === TouchType.Up || event.type === TouchType.Cancel) {
-                  this.pressedChipKey = '';
-                }
-              })
-              .onClick(() => { this.switchWealthMode('asset'); })
-
-              Row() {
-                Text('存钱')
-                  .fontSize(14)
-                  .fontWeight(FontWeight.Medium)
-                  .fontColor(this.wealthMode === 'saving' ?
-                  this.brandMain : $r('app.color.text_secondary'))
-              }
-              .width(56)
-              .height(36)
-              .justifyContent(FlexAlign.Center)
-              .scale({ x: this.pressedChipKey === 'mode_saving' ? 0.9 : 1, y: this.pressedChipKey === 'mode_saving' ? 0.9 : 1 })
-              .animation({ curve: MotionCurves.PRESS })
-              .onTouch((event: TouchEvent) => {
-                if (event.type === TouchType.Down) {
-                  this.pressedChipKey = 'mode_saving';
-                } else if (event.type === TouchType.Up || event.type === TouchType.Cancel) {
-                  this.pressedChipKey = '';
-                }
-              })
-              .onClick(() => { this.switchWealthMode('saving'); })
-            }
-          }
-        }
-        .height(38)
-        .borderRadius(19)
-        .border({ width: 1, color: $r('app.color.border_color') })
-        .backgroundColor($r('app.color.card_bg'))
+        // 资产 / 存钱 模式切换：系统 TabSegmentButtonV2（内置滑块动效与无障碍语义）
+        AppSegment({
+          items: this.wealthSegmentItems,
+          selected: this.wealthMode === 'saving' ? 1 : 0,
+          onSelect: (index: number) => { this.switchWealthMode(index === 0 ? 'asset' : 'saving'); },
+          segmentHeight: 38, segmentRadius: 19, itemHeight: 32, itemRadius: 17, labelSize: 14,
+          trackColor: $r('app.color.card_bg'), selectedFill: this.brandTint, selectedTextColor: this.brandMain
+        })
+          .width(this.wide ? 204 : 140)
       }
       .width('100%')
-      .margin({ top: 10, bottom: 12 })
+      .margin({ top: 10, bottom: 16 })
       }
       .width('100%')
       .expandSafeArea([SafeAreaType.SYSTEM], [SafeAreaEdge.TOP])
@@ -2713,620 +3619,65 @@ export struct WealthTab {
           if (this.wealthMode === 'asset') {
             // ===== 资产模式 =====
             Column() {
-              // 卡片 1：总资产 / 总负债 / 净资产
-              Column() {
-                Row() {
+              if (this.wide) {
+                Row({ space: 18 }) {
                   Column() {
-                    Text('总资产')
-                      .fontSize(13)
-                      .fontColor($r('app.color.text_secondary'))
-                    Text(this.amountText(this.getFundTotal()))
-                      .fontSize(24)
-                      .fontWeight(FontWeight.Bold)
-                      .fontColor($r('app.color.text_primary'))
-                      .margin({ top: 4 })
-                  }
-                  .alignItems(HorizontalAlign.Start)
-                  .layoutWeight(1)
-
+                    this.BalancePanel()
+                    this.AssetPieCard()
+                    this.NetAssetTrendCard()
+                  }.layoutWeight(46)
                   Column() {
-                    Text('总负债')
-                      .fontSize(13)
-                      .fontColor($r('app.color.text_secondary'))
-                    Text(this.amountText(this.getTotalDebt()))
-                      .fontSize(24)
-                      .fontWeight(FontWeight.Bold)
-                      .fontColor($r('app.color.expense_red'))
-                      .margin({ top: 4 })
-                  }
-                  .alignItems(HorizontalAlign.End)
-                  .layoutWeight(1)
-
-                  // 小眼睛：一键隐藏/显示资产金额
-                  SymbolGlyph(this.amountVisible ? $r('sys.symbol.eye') : $r('sys.symbol.eye_slash'))
-                    .fontSize(20)
-                    .fontColor([$r('app.color.text_secondary')])
-                    .margin({ left: 10 })
-                    .onClick(() => {
-                      animateTo({ curve: AnimationConfig.SPRING_SOFT }, () => {
-                        this.amountVisible = !this.amountVisible;
-                      });
-                      this.saveAmountVisible(this.amountVisible);
-                    })
-                }
-                .width('100%')
-
-                Divider()
-                  .color($r('app.color.border_color'))
-                  .margin({ top: 14, bottom: 10 })
-
-                Row() {
-                  Text('净资产')
-                    .fontSize(13)
-                    .fontColor($r('app.color.text_secondary'))
-                  Blank()
-                  Text(this.amountText(this.getNetAsset()))
-                    .fontSize(15)
-                    .fontWeight(FontWeight.Bold)
-                    .fontColor(this.getNetAsset() >= 0 ?
-                    $r('app.color.income_gold') : $r('app.color.expense_red'))
-                }
-                .width('100%')
+                    this.WalletAccounts()
+                    this.HealthCard()
+                  }.layoutWeight(54)
+                }.width('100%').alignItems(VerticalAlign.Top)
+              } else {
+                this.BalancePanel()
+                this.WalletAccounts()
+                this.AssetPieCard()
+                this.NetAssetTrendCard()
+                this.HealthCard()
               }
-              .width('100%')
-              .padding(16)
-              .backgroundColor($r('app.color.card_bg'))
-              .borderRadius(18)
-              .shadow({ radius: 20, color: $r('app.color.shadow_color'), offsetX: 0, offsetY: 8 }).border({ width: 1, color: $r('app.color.border_color') })
-              .margin({ bottom: 12 })
-
-              // 卡片 1.5：财务健康度
-              this.HealthCard()
-
-              // 卡片 2：资金账户
-              Column() {
-                Row() {
-                  Text('资金账户')
-                    .fontSize(17)
-                    .fontWeight(FontWeight.Medium)
-                    .fontColor($r('app.color.text_primary'))
-                  Blank()
-                  Text(this.amountText(this.getFundTotal()))
-                    .fontSize(14)
-                    .fontColor($r('app.color.text_secondary'))
-                    .margin({ right: 10 })
-                  this.AddChip(() => { this.openFundAddDialog(); })
-                }
-                .width('100%')
-                .margin({ bottom: 4 })
-
-                if (this.fundAccounts.length === 0) {
-                  Column() {
-                    Text('暂无资金账户')
-                      .fontSize(14)
-                      .fontColor($r('app.color.text_secondary'))
-                    Text('添加现金、微信、支付宝等账户，自动计入总资产')
-                      .fontSize(12)
-                      .fontColor($r('app.color.text_secondary'))
-                      .margin({ top: 4 })
-                  }
-                  .width('100%')
-                  .alignItems(HorizontalAlign.Center)
-                  .padding({ top: 20, bottom: 20 })
-                } else {
-                  ForEach(this.fundAccounts, (item: FundAccount, index: number) => {
-                    Row() {
-                      this.AccountAvatar(item.name, this.getPaletteColor(index))
-
-                      Text(item.name)
-                        .fontSize(15)
-                        .fontColor($r('app.color.text_primary'))
-                        .margin({ left: 12 })
-                        .layoutWeight(1)
-
-                      Text(this.amountText(item.amount))
-                        .fontSize(15)
-                        .fontWeight(FontWeight.Medium)
-                        .fontColor($r('app.color.text_primary'))
-                        .margin({ right: 8 })
-
-                      this.RowActionIcons(
-                        () => { this.openFundEditDialog(index); },
-                        () => { this.deleteFundAccount(index); }
-                      )
-                    }
-                    .width('100%')
-                    .padding({ top: 10, bottom: 10 })
-                  }, (item: FundAccount) => item.name + '_' + item.amount.toFixed(2))
-                }
-              }
-              .width('100%')
-              .padding(16)
-              .backgroundColor($r('app.color.card_bg'))
-              .borderRadius(18)
-              .shadow({ radius: 20, color: $r('app.color.shadow_color'), offsetX: 0, offsetY: 8 }).border({ width: 1, color: $r('app.color.border_color') })
-              .margin({ bottom: 12 })
-
-              // 卡片 2.5：资产分布
-              this.AssetPieCard()
-
-              // 卡片 3：信用账户
-              Column() {
-                Row() {
-                  Text('信用账户')
-                    .fontSize(17)
-                    .fontWeight(FontWeight.Medium)
-                    .fontColor($r('app.color.text_primary'))
-                  Blank()
-                  this.AddChip(() => { this.openCreditAddDialog(); })
-                }
-                .width('100%')
-                .margin({ bottom: 4 })
-
-                if (this.creditAccounts.length === 0) {
-                  Column() {
-                    Text('暂无信用账户')
-                      .fontSize(14)
-                      .fontColor($r('app.color.text_secondary'))
-                    Text('添加信用卡、花呗等账户，记录欠款情况')
-                      .fontSize(12)
-                      .fontColor($r('app.color.text_secondary'))
-                      .margin({ top: 4 })
-                  }
-                  .width('100%')
-                  .alignItems(HorizontalAlign.Center)
-                  .padding({ top: 20, bottom: 20 })
-                } else {
-                  ForEach(this.creditAccounts, (item: CreditAccount, index: number) => {
-                    Row() {
-                      this.AccountAvatar(item.name, this.getPaletteColor(index))
-
-                      Column() {
-                        Text(item.name)
-                          .fontSize(15)
-                          .fontColor($r('app.color.text_primary'))
-                        if (item.dueDate > 0) {
-                          Text(this.getDueDateText(item.dueDate))
-                            .fontSize(12)
-                            .fontColor(this.getDueDays(item.dueDate) < 0 ?
-                            $r('app.color.expense_red') : $r('app.color.text_secondary'))
-                            .margin({ top: 2 })
-                        }
-                      }
-                      .alignItems(HorizontalAlign.Start)
-                      .margin({ left: 12 })
-                      .layoutWeight(1)
-
-                      Text(this.amountText(item.debt))
-                        .fontSize(15)
-                        .fontWeight(FontWeight.Medium)
-                        .fontColor($r('app.color.expense_red'))
-                        .margin({ right: 8 })
-
-                      this.RowActionIcons(
-                        () => { this.openCreditEditDialog(index); },
-                        () => { this.deleteCreditAccount(index); }
-                      )
-                    }
-                    .width('100%')
-                    .padding({ top: 10, bottom: 10 })
-                  }, (item: CreditAccount) =>
-                  item.id.toString() + '_' + item.debt.toFixed(2) + '_' + item.dueDate.toString())
-
-                  Divider()
-                    .color($r('app.color.border_color'))
-                    .margin({ top: 6, bottom: 6 })
-
-                  Row() {
-                    Text('合计欠款')
-                      .fontSize(13)
-                      .fontColor($r('app.color.text_secondary'))
-                    Blank()
-                    Text(this.amountText(this.getTotalDebt()))
-                      .fontSize(15)
-                      .fontWeight(FontWeight.Bold)
-                      .fontColor($r('app.color.expense_red'))
-                  }
-                  .width('100%')
-                }
-              }
-              .width('100%')
-              .padding(16)
-              .backgroundColor($r('app.color.card_bg'))
-              .borderRadius(18)
-              .shadow({ radius: 20, color: $r('app.color.shadow_color'), offsetX: 0, offsetY: 8 }).border({ width: 1, color: $r('app.color.border_color') })
-              .margin({ bottom: 12 })
-
-              // 卡片 3.5：净资产趋势
-              this.NetAssetTrendCard()
             }
             .width('100%')
-            // 左侧 Tab 内容：从左侧滑入/滑出（跟随滑块方向，柔和弹簧）
-            .transition(TransitionEffect.translate({ x: -48 })
-              .combine(TransitionEffect.OPACITY)
-              .animation({ curve: AnimationConfig.SPRING_SOFT }))
+            // 从首页指定模式进入时只播放整页动效，避免缓存的另一组金额叠在新内容上。
+            .transition(this.active ? segmentSwap(-1) : TransitionEffect.IDENTITY)
           } else {
             // ===== 存钱模式 =====
             Column() {
-              // 目标列表标题
-              Row() {
-                Text('存钱目标')
-                  .fontSize(17)
-                  .fontWeight(FontWeight.Medium)
-                  .fontColor($r('app.color.text_primary'))
-                  .overlay(this.SquiggleDeco(), { align: Alignment.Bottom, offset: { x: 0, y: 5 } })
-                Blank()
-                Row() {
-                  HandIcon({ name: 'target', iconSize: 13 })
-                  Text('发起挑战')
-                    .fontSize(13)
-                    .fontWeight(FontWeight.Medium)
-                    .fontColor($r('app.color.income_gold'))
-                    .margin({ left: 3 })
-                }
-                .alignItems(VerticalAlign.Center)
-                .padding({ left: 10, right: 10, top: 5, bottom: 5 })
-                .backgroundColor($r('app.color.category_btn_bg'))
-                .borderRadius(8)
-                .margin({ right: 8 })
-                .scale({ x: this.pressedChipKey === 'challenge' ? 0.9 : 1, y: this.pressedChipKey === 'challenge' ? 0.9 : 1 })
-                .animation({ curve: MotionCurves.PRESS })
-                .onTouch((event: TouchEvent) => {
-                  if (event.type === TouchType.Down) {
-                    this.pressedChipKey = 'challenge';
-                  } else if (event.type === TouchType.Up || event.type === TouchType.Cancel) {
-                    this.pressedChipKey = '';
-                  }
-                })
-                .onClick(() => { this.openChallengeDialog(); })
-                this.AddChip(() => { this.openGoalAddDialog(); })
-              }
-              .width('100%')
-              .margin({ bottom: 12 })
-
-              if (this.savingGoals.length === 0) {
-                Column() {
-                  Text('还没有存钱目标')
-                    .fontSize(14)
-                    .fontColor($r('app.color.text_secondary'))
-                  Text('点击「添加」，为想买的东西攒钱吧')
-                    .fontSize(12)
-                    .fontColor($r('app.color.text_secondary'))
-                    .margin({ top: 4 })
-                }
-                .width('100%')
-                .alignItems(HorizontalAlign.Center)
-                .padding({ top: 40, bottom: 40 })
-                .backgroundColor($r('app.color.card_bg'))
-                .borderRadius(18)
-                .shadow({ radius: 20, color: $r('app.color.shadow_color'), offsetX: 0, offsetY: 8 }).border({ width: 1, color: $r('app.color.border_color') })
-              } else {
-                // 每个存钱目标一张独立小卡片：点击卡片进入目标详情页（旅程/存入/日记）
-                ForEach(this.savingGoals, (item: SavingGoal, index: number) => {
+              if (this.wide) {
+                Row({ space: 18 }) {
                   Column() {
-                    Row() {
-                      Text(item.name)
-                        .fontSize(16)
-                        .fontWeight(FontWeight.Medium)
-                        .fontColor($r('app.color.text_primary'))
-                      if (item.challengeType && getChallengeTemplate(item.challengeType)) {
-                        Row() {
-                          HandIcon({ name: 'target', iconSize: 11 })
-                          Text('挑战')
-                            .fontSize(10)
-                            .fontWeight(FontWeight.Medium)
-                            .fontColor($r('app.color.income_gold'))
-                            .margin({ left: 2 })
-                        }
-                        .alignItems(VerticalAlign.Center)
-                        .padding({ left: 6, right: 6, top: 2, bottom: 2 })
-                        .backgroundColor($r('app.color.category_btn_bg'))
-                        .borderRadius(8)
-                        .margin({ left: 6 })
-                      }
-                      Blank()
-                      Text(this.getGoalPercent(item.saved, item.target) + '%')
-                        .fontSize(13)
-                        .fontWeight(FontWeight.Medium)
-                        .fontColor(this.getGoalPercent(item.saved, item.target) >= 100 ?
-                        $r('app.color.income_gold') : this.brandMain)
-                    }
-                    .width('100%')
-
-                    Progress({
-                      value: this.getGoalPercent(item.saved, item.target),
-                      total: 100,
-                      type: ProgressType.Linear
-                    })
-                      .width('100%')
-                      .height(8)
-                      .color(this.getGoalPercent(item.saved, item.target) >= 100 ?
-                      $r('app.color.income_gold') : this.brandMain)
-                      .margin({ top: 10 })
-
-                    // 达成预测：按近3个月平均结余估算
-                    Text(this.getGoalPrediction(item))
-                      .fontSize(12)
-                      .fontColor(this.getGoalPredictionColor(item))
-                      .margin({ top: 8 })
-
-                    Row() {
-                      Column() {
-                        Text('已存入')
-                          .fontSize(12)
-                          .fontColor($r('app.color.text_secondary'))
-                        Text('¥' + this.formatAmount(item.saved))
-                          .fontSize(16)
-                          .fontWeight(FontWeight.Bold)
-                          .fontColor($r('app.color.income_gold'))
-                          .margin({ top: 2 })
-                      }
-                      .alignItems(HorizontalAlign.Start)
-                      .layoutWeight(1)
-
-                      Column() {
-                        Text('目标总额')
-                          .fontSize(12)
-                          .fontColor($r('app.color.text_secondary'))
-                        Text('¥' + this.formatAmount(item.target))
-                          .fontSize(16)
-                          .fontWeight(FontWeight.Bold)
-                          .fontColor($r('app.color.text_primary'))
-                          .margin({ top: 2 })
-                      }
-                      .alignItems(HorizontalAlign.End)
-
-                      this.RowActionIcons(
-                        () => { this.openGoalEditDialog(index); },
-                        () => { this.deleteSavingGoal(index); }
-                      )
-                    }
-                    .width('100%')
-                    .margin({ top: 12 })
-                    .alignItems(VerticalAlign.Top)
-                  }
-                  .width('100%')
-                  .padding(16)
-                  .backgroundColor($r('app.color.card_bg'))
-                  .borderRadius(18)
-                  .shadow({ radius: 20, color: $r('app.color.shadow_color'), offsetX: 0, offsetY: 8 }).border({ width: 1, color: $r('app.color.border_color') })
-                  .margin({ bottom: 12 })
-                  .onClick(() => { this.openGoalDetail(item); })
-                }, (item: SavingGoal) =>
-                item.id.toString() + '_' + item.saved.toFixed(2) + '_' + item.target.toFixed(2))
-              }
-
-              // ===== 愿望清单（30 天冷静期） =====
-              Row() {
-                Text('愿望清单')
-                  .fontSize(17)
-                  .fontWeight(FontWeight.Medium)
-                  .fontColor($r('app.color.text_primary'))
-                Text(`想买的先冷静 ${WISH_COOLING_DAYS} 天`)
-                  .fontSize(11)
-                  .fontColor($r('app.color.text_secondary'))
-                  .margin({ left: 8 })
-                Blank()
-                this.AddChip(() => { this.openWishAddDialog(); })
-              }
-              .width('100%')
-              .margin({ top: 4, bottom: 12 })
-
-              if (this.wishes.length === 0) {
-                Column() {
-                  Text('还没有愿望')
-                    .fontSize(14)
-                    .fontColor($r('app.color.text_secondary'))
-                  Text('想买的大件先放这里冷静冷静，冷静期满还想买再出手')
-                    .fontSize(12)
-                    .fontColor($r('app.color.text_secondary'))
-                    .margin({ top: 4 })
-                }
-                .width('100%')
-                .alignItems(HorizontalAlign.Center)
-                .padding({ top: 26, bottom: 26 })
-                .backgroundColor($r('app.color.card_bg'))
-                .borderRadius(18)
-                .shadow({ radius: 20, color: $r('app.color.shadow_color'), offsetX: 0, offsetY: 8 }).border({ width: 1, color: $r('app.color.border_color') })
-              } else {
-                ForEach(this.wishes, (item: WishItem, index: number) => {
+                    this.GoalPanel()
+                  }.layoutWeight(52)
                   Column() {
-                    Row() {
-                      HandIcon({ name: item.status === 'cooling' ? 'ice' : 'heart', iconSize: 20 })
-                      Column() {
-                        Text(item.name)
-                          .fontSize(15)
-                          .fontWeight(FontWeight.Medium)
-                          .fontColor($r('app.color.text_primary'))
-                        if (item.status === 'cooling') {
-                          Text(wishCoolingRemain(item) > 0 ?
-                            `冷静期还剩 ${wishCoolingRemain(item)} 天` : '冷静期已满，该做决定了')
-                            .fontSize(12)
-                            .fontColor(wishCoolingRemain(item) > 0 ?
-                            $r('app.color.text_secondary') : $r('app.color.budget_orange'))
-                            .margin({ top: 3 })
-                        } else {
-                          Text('冷静期满，还想买 ✓')
-                            .fontSize(12)
-                            .fontColor($r('app.color.expense_red'))
-                            .margin({ top: 3 })
-                        }
-                      }
-                      .alignItems(HorizontalAlign.Start)
-                      .layoutWeight(1)
-                      .margin({ left: 10 })
-
-                      Text('¥' + this.formatAmount(item.price))
-                        .fontSize(15)
-                        .fontWeight(FontWeight.Bold)
-                        .fontColor($r('app.color.text_primary'))
-                    }
-                    .width('100%')
-
-                    if (item.status === 'cooling') {
-                      Progress({
-                        value: WISH_COOLING_DAYS - wishCoolingRemain(item),
-                        total: WISH_COOLING_DAYS,
-                        type: ProgressType.Linear
-                      })
-                        .width('100%')
-                        .height(5)
-                        .borderRadius(3)
-                        .color(wishCoolingRemain(item) > 0 ?
-                        this.brandMain : $r('app.color.budget_orange'))
-                        .margin({ top: 10 })
-
-                      if (wishCoolingRemain(item) === 0) {
-                        Row() {
-                          Blank()
-                          Text('做决定')
-                            .fontSize(13)
-                            .fontWeight(FontWeight.Bold)
-                            .fontColor($r('app.color.text_white'))
-                            .backgroundColor($r('app.color.budget_orange'))
-                            .borderRadius(15)
-                            .padding({ left: 16, right: 16, top: 6, bottom: 6 })
-                            .margin({ top: 10 })
-                            .scale({ x: this.pressedChipKey === ('decide_' + index) ? 0.9 : 1, y: this.pressedChipKey === ('decide_' + index) ? 0.9 : 1 })
-                            .animation({ curve: MotionCurves.PRESS })
-                            .onTouch((event: TouchEvent) => {
-                              if (event.type === TouchType.Down) {
-                                this.pressedChipKey = 'decide_' + index;
-                              } else if (event.type === TouchType.Up || event.type === TouchType.Cancel) {
-                                this.pressedChipKey = '';
-                              }
-                            })
-                            .onClick(() => { this.onWishDecide(index); })
-                        }
-                        .width('100%')
-                      }
-                    } else {
-                      Row() {
-                        Blank()
-                         Text('转存钱目标')
-                           .fontSize(13)
-                           .fontWeight(FontWeight.Medium)
-                           .fontColor($r('app.color.income_gold'))
-                           .padding({ left: 12, right: 12, top: 6, bottom: 6 })
-                           .backgroundColor($r('app.color.category_btn_bg'))
-                           .borderRadius(15)
-                           .scale({ x: this.pressedChipKey === ('convert_' + index) ? 0.9 : 1, y: this.pressedChipKey === ('convert_' + index) ? 0.9 : 1 })
-                           .animation({ curve: MotionCurves.PRESS })
-                           .onTouch((event: TouchEvent) => {
-                             if (event.type === TouchType.Down) {
-                               this.pressedChipKey = 'convert_' + index;
-                             } else if (event.type === TouchType.Up || event.type === TouchType.Cancel) {
-                               this.pressedChipKey = '';
-                             }
-                           })
-                           .onClick(() => { this.dropWish(index, true); })
-                         Text('移除')
-                           .fontSize(13)
-                           .fontColor($r('app.color.text_secondary'))
-                           .padding({ left: 12, right: 12, top: 6, bottom: 6 })
-                           .margin({ left: 8 })
-                           .scale({ x: this.pressedChipKey === ('remove_' + index) ? 0.9 : 1, y: this.pressedChipKey === ('remove_' + index) ? 0.9 : 1 })
-                           .animation({ curve: MotionCurves.PRESS })
-                           .onTouch((event: TouchEvent) => {
-                             if (event.type === TouchType.Down) {
-                               this.pressedChipKey = 'remove_' + index;
-                             } else if (event.type === TouchType.Up || event.type === TouchType.Cancel) {
-                               this.pressedChipKey = '';
-                             }
-                           })
-                           .onClick(() => { this.dropWish(index, false); })
-                      }
-                      .width('100%')
-                      .margin({ top: 10 })
-                    }
-                  }
-                  .width('100%')
-                  .padding(16)
-                  .backgroundColor($r('app.color.card_bg'))
-                  .borderRadius(18)
-                  .shadow({ radius: 20, color: $r('app.color.shadow_color'), offsetX: 0, offsetY: 8 }).border({ width: 1, color: $r('app.color.border_color') })
-                  .margin({ bottom: 12 })
-                  .onClick(() => {
-                    if (item.status === 'cooling' && wishCoolingRemain(item) === 0) {
-                      this.onWishDecide(index);
-                    }
-                  })
-                }, (item: WishItem) =>
-                item.id.toString() + '_' + item.status + '_' + wishCoolingRemain(item).toString())
+                    this.WishPanel()
+                    this.EarningEntry()
+                  }.layoutWeight(48)
+                }.width('100%').alignItems(VerticalAlign.Top)
+              } else {
+                this.GoalPanel()
+                this.WishPanel()
               }
             }
             .width('100%')
-            // 右侧 Tab 内容：从右侧滑入/滑出（跟随滑块方向，柔和弹簧）
-            .transition(TransitionEffect.translate({ x: 48 })
-              .combine(TransitionEffect.OPACITY)
-              .animation({ curve: AnimationConfig.SPRING_SOFT }))
+            .transition(this.active ? segmentSwap(1) : TransitionEffect.IDENTITY)
           }
 
-          // ===== 赚钱计时入口 =====
-          Row() {
-            Row() {
-              HandIcon({ name: 'hourglass', iconSize: 22 })
-            }
-            .width(42)
-            .height(42)
-            .justifyContent(FlexAlign.Center)
-            .backgroundColor(this.brandTint)
-            .borderRadius(12)
-
-            Column() {
-              Text('赚钱计时')
-                .fontSize(16)
-                .fontWeight(FontWeight.Bold)
-                .fontColor($r('app.color.text_primary'))
-              Text('设定时薪开始工作，实时看钱进账')
-                .fontSize(12)
-                .fontColor($r('app.color.text_secondary'))
-                .margin({ top: 3 })
-            }
-            .alignItems(HorizontalAlign.Start)
-            .layoutWeight(1)
-            .margin({ left: 12 })
-
-            Text('开始')
-              .fontSize(13)
-              .fontWeight(FontWeight.Bold)
-              .fontColor($r('app.color.text_white'))
-              .padding({ left: 16, right: 16, top: 7, bottom: 7 })
-              .backgroundColor($r('app.color.income_gold'))
-              .borderRadius(15)
-            .scale({
-              x: this.pressedChipKey === 'earning_go' ? 0.92 : 1,
-              y: this.pressedChipKey === 'earning_go' ? 0.92 : 1
-            })
-            .animation({ curve: MotionCurves.PRESS })
-            .onTouch((event: TouchEvent) => {
-              if (event.type === TouchType.Down) {
-                this.pressedChipKey = 'earning_go';
-              } else if (event.type === TouchType.Up || event.type === TouchType.Cancel) {
-                this.pressedChipKey = '';
-              }
-            })
+          if (!this.wide || this.wealthMode === 'asset') {
+            this.EarningEntry()
           }
-          .width('100%')
-          .padding(14)
-          .backgroundColor($r('app.color.card_bg'))
-          .borderRadius(18)
-          .shadow({ radius: 20, color: $r('app.color.shadow_color'), offsetX: 0, offsetY: 8 })
-          .border({ width: 1, color: $r('app.color.border_color') })
-          .margin({ top: 4, bottom: 12 })
-          .onClick(() => {
-            this.navPathStack.pushPathByName('EarningTimerPage', undefined);
-          })
 
           // 尾部占位：避开悬浮页签栏（栏高 56 + 底边距 navBarVp + 呼吸 12），划到底部内容不被栏体遮挡
           Column()
             .width('100%')
-            .height(this.navBarVp + 68)
+            .height(this.navBarVp + (this.wide ? 84 : 68))
         }
         .width('100%')
         .padding({ bottom: 0 })
       }
       .width('100%')
+      .align(Alignment.Top)
       .layoutWeight(1)
       .scrollBar(BarState.Off)
       .edgeEffect(EdgeEffect.Spring)

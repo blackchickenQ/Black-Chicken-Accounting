@@ -1,6 +1,7 @@
 import dataPreferences from '@ohos.data.preferences';
 import { common } from '@kit.AbilityKit';
 import { loadEggCoins, addEggCoins } from './Gameplay';
+import { countsAsExpense } from './TxnType';
 
 // ========== 新玩法系统：签到日历 / 摇钱树 / 记账盲盒机 / 预算守护战 / 无消费日挑战 ==========
 // 五个玩法的进度/记录均按账本独立存档；鸡蛋币为全局共享货币。
@@ -58,6 +59,7 @@ export interface PlaygroundBillInput {
   type: string;
   date: number;
   ledgerId?: number;
+  txnType?: string;
 }
 
 async function loadPlaygroundBills(context: common.UIAbilityContext,
@@ -109,7 +111,7 @@ export async function savePlaygroundLedgerId(context: common.UIAbilityContext, l
 function expenseOnDay(bills: PlaygroundBillInput[], dayKeyStr: string): number {
   let total = 0;
   for (const b of bills) {
-    if (b.type === '支出' && dateKey(new Date(b.date)) === dayKeyStr) {
+    if (countsAsExpense(b.type, b.txnType) && dateKey(new Date(b.date)) === dayKeyStr) {
       total += b.amount;
     }
   }
@@ -122,7 +124,7 @@ function weeklyExpenseOf(bills: PlaygroundBillInput[]): number {
   const today = todayKey();
   let total = 0;
   for (const b of bills) {
-    if (b.type !== '支出') {
+    if (!countsAsExpense(b.type, b.txnType)) {
       continue;
     }
     const k = dateKey(new Date(b.date));

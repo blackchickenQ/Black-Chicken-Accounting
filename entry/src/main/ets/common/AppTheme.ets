@@ -9,6 +9,16 @@ export function withAlpha(hex: string, alpha: string): string {
   return '#' + alpha + hex.substring(1);
 }
 
+// ---------- 语义圆角令牌（视觉值分层，避免各处魔法数字） ----------
+export class AppRadius {
+  static readonly SM: number = 8;      // 内部小块/色点
+  static readonly MD: number = 12;     // 次级卡片/输入块
+  static readonly LG: number = 16;     // 标准卡片
+  static readonly XL: number = 18;     // 大卡片/容器
+  static readonly XXL: number = 24;    // 弹层/底部面板
+  static readonly PILL: number = 999;  // 胶囊按钮
+}
+
 // 资产/账单列表项色点调色板（15 色，按索引轮转）
 export const ASSET_PALETTE: string[] = [
   '#FF6B6B', '#4ECDC4', '#45B7D1', '#FFA94D', '#A29BFE',
@@ -63,50 +73,51 @@ export interface BrandThemePreset {
 // AppStorage 键：applyBrandTheme 写入，各组件通过 @StorageProp 读取实现全局联动
 export const BRAND_THEME_INDEX_KEY: string = 'brand_theme_index';
 
+// 浅色模式下 main 同时用于白底小字和实心按钮，deep 用于承载白字的选中态与渐变。
 export const BRAND_THEMES: BrandThemePreset[] = [
   {
     name: '静谧蓝',
-    light: { main: '#4E6EF2', light: '#7B93FF', deep: '#3A55E0', tint: '#EEF1FE' },
+    light: { main: '#395BD7', light: '#7B93FF', deep: '#304BC7', tint: '#EEF1FE' },
     dark: { main: '#6E87FF', light: '#3D55CC', deep: '#2E40A8', tint: '#232A45' }
   },
   {
     name: '青碧色',
-    light: { main: '#00A8BD', light: '#3FC9DB', deep: '#008DA1', tint: '#E0F7FA' },
+    light: { main: '#006F82', light: '#3FC9DB', deep: '#006579', tint: '#E0F7FA' },
     dark: { main: '#2EC4D8', light: '#00829A', deep: '#006475', tint: '#12333B' }
   },
   {
     name: '薄荷绿',
-    light: { main: '#12B886', light: '#4DD4AC', deep: '#0CA678', tint: '#E6FAF3' },
+    light: { main: '#007857', light: '#4DD4AC', deep: '#006B4F', tint: '#E6FAF3' },
     dark: { main: '#38D9A9', light: '#0C8F6C', deep: '#087150', tint: '#0F3A2D' }
   },
   {
     name: '活力橙',
-    light: { main: '#FF8A3D', light: '#FFAD70', deep: '#F2711C', tint: '#FFF3EA' },
+    light: { main: '#B34808', light: '#FFAD70', deep: '#9C410A', tint: '#FFF3EA' },
     dark: { main: '#FF9F5A', light: '#C05A15', deep: '#8F4210', tint: '#3D2818' }
   },
   {
     name: '樱花粉',
-    light: { main: '#EC6FA0', light: '#F49BC0', deep: '#D5568A', tint: '#FDEEF5' },
+    light: { main: '#B03468', light: '#F49BC0', deep: '#9C275B', tint: '#FDEEF5' },
     dark: { main: '#FF9CC4', light: '#B84B7C', deep: '#8A3760', tint: '#3A1E2C' }
   },
   {
     name: '葡萄紫',
-    light: { main: '#9C6BF2', light: '#BC94FF', deep: '#8452E0', tint: '#F3EDFE' },
+    light: { main: '#7240C8', light: '#BC94FF', deep: '#6232B1', tint: '#F3EDFE' },
     dark: { main: '#B48CFF', light: '#7447C4', deep: '#5A36A0', tint: '#2A1D45' }
   },
   {
     name: '汽水蓝',
-    light: { main: '#2EB8F0', light: '#6FD3FF', deep: '#0E9BD8', tint: '#E5F8FF' },
+    light: { main: '#006CA3', light: '#6FD3FF', deep: '#005C93', tint: '#E5F8FF' },
     dark: { main: '#54C7F5', light: '#0B7FB0', deep: '#0A6288', tint: '#123A4D' }
   },
   {
     name: '青柠苏打',
-    light: { main: '#84CC16', light: '#B5E85C', deep: '#65A30D', tint: '#F2FCE3' },
+    light: { main: '#4A710C', light: '#B5E85C', deep: '#416308', tint: '#F2FCE3' },
     dark: { main: '#A3D94E', light: '#4E7A0B', deep: '#3C5F09', tint: '#1E2E10' }
   },
   {
     name: '蜜桃气泡',
-    light: { main: '#FB7185', light: '#FDA4AF', deep: '#E11D48', tint: '#FFF1F2' },
+    light: { main: '#C1274C', light: '#FDA4AF', deep: '#B71B40', tint: '#FFF1F2' },
     dark: { main: '#FB8FA3', light: '#BE3D55', deep: '#8F2A3D', tint: '#3B1A20' }
   }
 ];

@@ -1,4 +1,5 @@
 // pages/LedgerManagePage.ets
+import { CAMPUS_PLAN_KEY, readBudget, WeeklyLimit } from '../common/CampusBudget';
 import dataPreferences from '@ohos.data.preferences';
 import { common } from '@kit.AbilityKit';
 import {
@@ -386,6 +387,13 @@ struct LedgerManagePage {
         await prefs.put('budget', JSON.stringify(kept));
       }
 
+      const campusRaw = prefs.getSync(CAMPUS_PLAN_KEY, '') as string;
+      if (campusRaw) {
+        const plan = readBudget(campusRaw);
+        plan.weekly = plan.weekly.filter((limit: WeeklyLimit) => limit.ledgerId !== ledger.id);
+        prefs.putSync(CAMPUS_PLAN_KEY, JSON.stringify(plan));
+      }
+
       // 4. 若删除的是当前账本，切回默认账本
       const currentIdStr = await prefs.get('current_ledger_id', '') as string;
       if (currentIdStr === ledger.id.toString()) {
@@ -471,6 +479,7 @@ struct LedgerManagePage {
           .fontSize(24)
           .fontWeight(FontWeight.Bold)
           .fontColor([$r('app.color.text_primary')])
+          .accessibilityText('返回')
           .scale({ x: this.pressedChipKey === 'back' ? 0.8 : 1, y: this.pressedChipKey === 'back' ? 0.8 : 1 })
           .animation({ curve: MotionCurves.PRESS })
           .onTouch((event: TouchEvent) => {
@@ -494,6 +503,7 @@ struct LedgerManagePage {
         SymbolGlyph($r('sys.symbol.plus'))
           .fontSize(24)
           .fontColor([this.brandMain])
+          .accessibilityText('添加')
           .scale({ x: this.pressedChipKey === 'add' ? 0.8 : 1, y: this.pressedChipKey === 'add' ? 0.8 : 1 })
           .animation({ curve: MotionCurves.PRESS })
           .onTouch((event: TouchEvent) => {
@@ -560,19 +570,15 @@ struct LedgerManagePage {
                 .margin({ left: 12 })
 
                 // 编辑
-                Image($r('sys.media.ohos_ic_public_edit'))
-                  .width(20)
-                  .height(20)
-                  .fillColor(this.brandMain)
+                SymbolGlyph($r('sys.symbol.square_and_pencil')).fontSize(20).fontColor([this.brandMain])
+                  .accessibilityText('编辑')
                   .margin({ right: 12 })
                   .onClick(() => { this.openEditDialog(item); })
 
                 // 删除（默认账本隐藏）
                 if (!item.isDefault) {
-                  Image($r('sys.media.ohos_ic_public_remove'))
-                    .width(20)
-                    .height(20)
-                    .fillColor($r('app.color.expense_red'))
+                  SymbolGlyph($r('sys.symbol.trash')).fontSize(20).fontColor([$r('app.color.expense_red')])
+                    .accessibilityText('删除')
                     .onClick(() => { this.deleteLedger(item); })
                 }
               }
@@ -600,10 +606,8 @@ struct LedgerManagePage {
                   .fontSize(14)
                   .fontColor($r('app.color.expense_red'))
                 Blank()
-                Image($r('sys.media.ohos_ic_public_remove'))
-                  .width(16)
-                  .height(16)
-                  .fillColor($r('app.color.expense_red'))
+                SymbolGlyph($r('sys.symbol.trash')).fontSize(16).fontColor([$r('app.color.expense_red')])
+                  .accessibilityText('删除')
               }
               .width('100%')
               .padding({ top: 10 })
@@ -617,8 +621,8 @@ struct LedgerManagePage {
             .borderRadius(16)
             .margin({ bottom: 12 })
             .transition(TransitionEffect.OPACITY
-              .combine(TransitionEffect.scale({ x: 0.9, y: 0.9 }))
-              .animation({ curve: AnimationConfig.SPRING }))
+              .animation({ curve: AnimationConfig.SPRING })
+              .combine(TransitionEffect.scale({ x: 0.9, y: 0.9 })))
             .scale({ x: this.pressedChipKey === 'item_' + index ? 0.96 : 1, y: this.pressedChipKey === 'item_' + index ? 0.96 : 1 })
             .animation({ curve: MotionCurves.PRESS })
             .onTouch((event: TouchEvent) => {

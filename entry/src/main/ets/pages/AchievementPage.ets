@@ -3,7 +3,7 @@ import dataPreferences from '@ohos.data.preferences';
 import { hapticTick } from '../common/Haptics';
 import { HandIcon } from '../common/HandIcon';
 import { AnimationConfig } from './Index';
-import { MotionCurves } from '../common/Motion';
+import { MotionCurves, MotionDuration, staggerDelay } from '../common/Motion';
 import { BrandSignals, DeviceSignals } from '../common/V2Signals';
 import {
   ACHIEVEMENT_DEFS,
@@ -116,17 +116,38 @@ struct AchievementPage {
   @Local evolveGlow: boolean = false; // 进化金光
   @Local celebrating: boolean = false; // 进化庆祝
   private bubbleTimer: number = -1;
+  private idleAnimating: boolean = false;  // 待机无限动画是否运行（页面隐藏时停止）
   private context = this.getUIContext().getHostContext() as common.UIAbilityContext;
 
-  async aboutToAppear(): Promise<void> {
-    // 待机呼吸动画：1.0 ↔ 1.05 无限往复
+  // 待机呼吸动画：1.0 ↔ 1.05；Beta 徽标呼吸脉动
+  // 仅在页面可见时运行，隐藏或退后台时停止，避免不可见节点持续占用渲染与功耗
+  private startIdleAnimations(): void {
+    if (this.idleAnimating) {
+      return;
+    }
+    this.idleAnimating = true;
     animateTo({ duration: 1300, curve: Curve.EaseInOut, iterations: -1, playMode: PlayMode.Alternate }, () => {
       this.chickBreathe = 1.05;
     });
-    // Beta 徽标呼吸脉动
     animateTo({ duration: 900, curve: Curve.EaseInOut, iterations: -1, playMode: PlayMode.Alternate }, () => {
       this.betaPulse = 1.1;
     });
+  }
+
+  private stopIdleAnimations(): void {
+    if (!this.idleAnimating) {
+      return;
+    }
+    this.idleAnimating = false;
+    // 用一次短动画覆盖属性，打断无限往复循环并回到静止基准值
+    animateTo({ duration: MotionDuration.INSTANT, curve: Curve.EaseOut }, () => {
+      this.chickBreathe = 1;
+      this.betaPulse = 1;
+    });
+  }
+
+  async aboutToAppear(): Promise<void> {
+    this.startIdleAnimations();
     await this.refreshData();
   }
 
@@ -572,6 +593,7 @@ struct AchievementPage {
           .fontSize(24)
           .fontWeight(FontWeight.Bold)
           .fontColor([$r('app.color.text_primary')])
+          .accessibilityText('返回')
           .scale({ x: this.pressedChipKey === 'back' ? 0.8 : 1, y: this.pressedChipKey === 'back' ? 0.8 : 1 })
           .animation({ curve: MotionCurves.PRESS })
           .onTouch((event: TouchEvent) => {
@@ -625,8 +647,8 @@ struct AchievementPage {
                 .height('100%')
                 .objectFit(ImageFit.Cover)
                 .transition(TransitionEffect.OPACITY
-                  .combine(TransitionEffect.scale({ x: 0.96, y: 0.96 }))
-                  .animation({ curve: AnimationConfig.SPRING }))
+                  .animation({ curve: AnimationConfig.SPRING })
+                  .combine(TransitionEffect.scale({ x: 0.96, y: 0.96 })))
 
               // 进化金光 / 满级光环
               Column()
@@ -661,8 +683,8 @@ struct AchievementPage {
                     .padding({ left: 12, right: 12, top: 6, bottom: 6 })
                     .margin({ bottom: 6 })
                     .transition(TransitionEffect.OPACITY
-                      .combine(TransitionEffect.scale({ x: 0.8, y: 0.8 }))
-                      .animation({ curve: AnimationConfig.SPRING_SOFT }))
+                      .animation({ curve: AnimationConfig.SPRING_SOFT })
+                      .combine(TransitionEffect.scale({ x: 0.8, y: 0.8 })))
                 }
 
                 // 小鸡（站在鸡窝场景里）
@@ -671,6 +693,7 @@ struct AchievementPage {
                   .height(96)
                   .borderRadius(48)
                   .clip(true)
+                  .accessibilityText('小鸡形象，点击互动')
                   .scale({
                     x: this.chickBreathe * this.chickScaleBoost,
                     y: this.chickBreathe * this.chickScaleBoost
@@ -978,8 +1001,8 @@ struct AchievementPage {
             .overlay(this.TapeDeco(), { align: Alignment.TopStart, offset: { x: 22, y: -7 } })
             .margin({ bottom: 8 })
             .transition(TransitionEffect.OPACITY
-              .combine(TransitionEffect.translate({ y: 22 }))
-              .animation({ delay: 60, curve: AnimationConfig.SPRING_SOFT }))
+              .animation({ delay: 60, curve: AnimationConfig.SPRING_SOFT })
+              .combine(TransitionEffect.translate({ y: 22 })))
           }
 
           // ===== 每日任务 =====
@@ -1070,8 +1093,8 @@ struct AchievementPage {
                 .width('100%')
                 .padding({ top: 10, bottom: 10 })
                 .transition(TransitionEffect.OPACITY
-                  .combine(TransitionEffect.translate({ y: 18 }))
-                  .animation({ delay: index * 45, curve: AnimationConfig.SPRING_SOFT }))
+                  .animation({ delay: staggerDelay(index), curve: AnimationConfig.SPRING_SOFT })
+                  .combine(TransitionEffect.translate({ y: 18 })))
               }, (task: DailyTaskDef) =>
               task.id + (this.isTaskClaimed(task.id) ? '_2' : this.isTaskDone(task.id) ? '_1' : '_0'))
             }
@@ -1152,8 +1175,8 @@ struct AchievementPage {
             .overlay(this.TapeDeco(), { align: Alignment.TopStart, offset: { x: 22, y: -7 } })
             .margin({ bottom: 8 })
             .transition(TransitionEffect.OPACITY
-              .combine(TransitionEffect.translate({ y: 22 }))
-              .animation({ delay: 100, curve: AnimationConfig.SPRING_SOFT }))
+              .animation({ delay: 100, curve: AnimationConfig.SPRING_SOFT })
+              .combine(TransitionEffect.translate({ y: 22 })))
           }
 
           // ===== 小鸡旅行 =====
@@ -1269,8 +1292,8 @@ struct AchievementPage {
             .overlay(this.TapeDeco(), { align: Alignment.TopStart, offset: { x: 22, y: -7 } })
             .margin({ bottom: 8 })
             .transition(TransitionEffect.OPACITY
-              .combine(TransitionEffect.translate({ y: 22 }))
-              .animation({ delay: 140, curve: AnimationConfig.SPRING_SOFT }))
+              .animation({ delay: 140, curve: AnimationConfig.SPRING_SOFT })
+              .combine(TransitionEffect.translate({ y: 22 })))
           }
 
           // ===== 玩法乐园入口 =====
@@ -1335,8 +1358,8 @@ struct AchievementPage {
           .overlay(this.TapeDeco(), { align: Alignment.TopStart, offset: { x: 22, y: -7 } })
           .margin({ bottom: 8 })
           .transition(TransitionEffect.OPACITY
-            .combine(TransitionEffect.translate({ y: 22 }))
-            .animation({ delay: 150, curve: AnimationConfig.SPRING_SOFT }))
+            .animation({ delay: 150, curve: AnimationConfig.SPRING_SOFT })
+            .combine(TransitionEffect.translate({ y: 22 })))
 
           // ===== 鸡窝装修 =====
           Column() {
@@ -1522,8 +1545,8 @@ struct AchievementPage {
             .overlay(this.TapeDeco(), { align: Alignment.TopStart, offset: { x: 22, y: -7 } })
             .margin({ bottom: 8 })
             .transition(TransitionEffect.OPACITY
-              .combine(TransitionEffect.translate({ y: 22 }))
-              .animation({ delay: 180, curve: AnimationConfig.SPRING_SOFT }))
+              .animation({ delay: 180, curve: AnimationConfig.SPRING_SOFT })
+              .combine(TransitionEffect.translate({ y: 22 })))
           }
 
           // ===== 小鸡的宝藏（原勋章墙） =====
@@ -1610,8 +1633,8 @@ struct AchievementPage {
                 .shadow({ radius: 20, color: $r('app.color.shadow_color'), offsetX: 0, offsetY: 8 }).border({ width: 1, color: $r('app.color.border_color') })
                 .margin({ bottom: 12 })
                 .transition(TransitionEffect.OPACITY
-                  .combine(TransitionEffect.translate({ y: 26 }))
-                  .animation({ delay: index * 45, curve: AnimationConfig.SPRING_SOFT }))
+                  .animation({ delay: staggerDelay(index), curve: AnimationConfig.SPRING_SOFT })
+                  .combine(TransitionEffect.translate({ y: 26 })))
               }, (def: AchievementDef) =>
               def.id + (this.isUnlocked(def.id) ? '_1' : '_0') + '_' + this.getProgressValue(def).toString())
             }
@@ -1646,6 +1669,12 @@ struct AchievementPage {
     .backgroundColor($r('app.color.bg_main'))
     .onReady((ctx: NavDestinationContext) => {
       this.pathStack = ctx.pathStack;
+    })
+    .onShown(() => {
+      this.startIdleAnimations();
+    })
+    .onHidden(() => {
+      this.stopIdleAnimations();
     })
   }
 

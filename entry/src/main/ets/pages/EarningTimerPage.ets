@@ -2,13 +2,15 @@ import { common } from '@kit.AbilityKit';
 import dataPreferences from '@ohos.data.preferences';
 import { hapticTick } from '../common/Haptics';
 import { HandIcon } from '../common/HandIcon';
-import { MotionCurves } from '../common/Motion';
+import { MotionCurves, cardIn, contentSwap, popIn, PRESS_FEEDBACK, MotionDuration } from '../common/Motion';
+import { AppRadius } from '../common/AppTheme';
 import { AnimationConfig, BillItem, DEFAULT_LEDGER_ID } from './Index';
 import { BrandSignals, DeviceSignals } from '../common/V2Signals';
 import {
   EarningSettings,
   EarningSession,
   EarningRecord,
+  MAX_EARNING_SESSION_MS,
   defaultEarningSettings,
   loadEarningSettings,
   saveEarningSettings,
@@ -20,10 +22,12 @@ import {
   deleteEarningRecord,
   updateEarningRecordBill,
   computeEarnedAmount,
+  createRecordFromSession,
   formatDurationHMS,
   formatDurationShort,
   formatRecordTime
 } from '../common/EarningTimer';
+import { EarningLiveView } from '../common/EarningLiveView';
 
 // 解析正数输入，无效返回 0
 function parsePositiveInput(text: string): number {
@@ -32,6 +36,13 @@ function parsePositiveInput(text: string): number {
     return 0;
   }
   return v;
+}
+
+// 'HH:mm' -> 今日该时刻的 Date（时间选择器初始值）
+function hhmmToDate(hhmm: string): Date {
+  const d = new Date();
+  d.setHours(parseInt(hhmm.substring(0, 2), 10), parseInt(hhmm.substring(3, 5), 10), 0, 0);
+  return d;
 }
 
 // ========== 赚钱计时页：设置（时薪/总价）→ 计时（实时金额）→ 结算（一键入账）+ 历史 ==========
@@ -58,6 +69,11 @@ struct EarningTimerPage {
   @Local noteInput: string = '';
   @Local overtimeStop: boolean = false;
   @Local endAction: string = 'manual';
+  // 定时自动计时设置
+  @Local scheduleEnabled: boolean = false;
+  @Local scheduleStart: string = '09:00';
+  @Local scheduleEnd: string = '18:00';
+  @Local scheduleWorkdayOnly: boolean = false;
   // 计时态显示（tick 每 200ms 刷新）
   @Local elapsedMs: number = 0;
   @Local earnedDisplay: number = 0;
@@ -65,6 +81,10 @@ struct EarningTimerPage {
   // 结算态
   @Local lastRecord: EarningRecord | null = null;
   @Local resultBillId: number = 0;
+  // 结算金额滚动显示（结算页入场时从 0 数到实际值）
+  @Local resultShownAmount: number = 0;
+  // 计时金额每整分钟的进账脉冲
+  @Local amountPulse: boolean = false;
   // 历史
   @Local historyRecords: EarningRecord[] = [];
   // 按压中的按钮 key（Q弹缩放反馈）
@@ -73,11 +93,21 @@ struct EarningTimerPage {
   private quickRates: number[] = [15, 20, 30, 50, 100];
   private runningSession: EarningSession | null = null;
   private tickTimer: number = -1;
+  private syncWatchTimer: number = -1;
+  // 实况窗分钟水位线：金额每分钟同步一次（胶囊计时器由系统每秒自走）
+  private lastLiveMinute: number = -1;
+  // 金额脉冲分钟水位线
+  private uiMinuteMark: number = -1;
+  // 最近一次已保存的设置（表单输入被清空时的兜底来源，避免污染原值）
+  private savedSettings: EarningSettings | null = null;
+  // 8 小时上限自动结束防重入
+  private limitFinishing: boolean = false;
   private context = this.getUIContext().getHostContext() as common.UIAbilityContext;
 
   async aboutToAppear(): Promise<void> {
     // 上次的设置作为本次默认值
     const settings = await loadEarningSettings(this.context);
+    this.savedSettings = settings;
     this.inputMode = settings.mode;
     this.rateInput = settings.hourlyRate.toString();
     this.totalInput = settings.fixedTotal.toString();
@@ -85,20 +115,24 @@ struct EarningTimerPage {
     this.noteInput = settings.defaultNote;
     this.overtimeStop = settings.overtimePolicy === 'stop';
     this.endAction = settings.endAction;
+    this.scheduleEnabled = settings.scheduleEnabled;
+    this.scheduleStart = settings.scheduleStart;
+    this.scheduleEnd = settings.scheduleEnd;
+    this.scheduleWorkdayOnly = settings.scheduleWorkdayOnly;
     this.historyRecords = await loadEarningRecords(this.context);
     // 闪退/重启恢复：存在进行中的会话则直接回到计时态
     const sess = await loadEarningSession(this.context);
     if (sess !== null) {
-      this.runningSession = sess;
-      this.pageState = 'running';
-      this.paused = sess.segmentStartTs === 0;
-      this.refreshTick();
-      this.startTicking();
+      // 进程重启后实况窗已随进程关闭，重建；进程存活时 start 内部去重
+      this.adoptSession(sess);
     }
+    // 轮询同步定时调度器在本页之外开始/结束的会话
+    this.startSyncWatch();
   }
 
   aboutToDisappear(): void {
     this.stopTicking();
+    this.stopSyncWatch();
   }
 
   // ---------- 计时引擎：时间戳累积法，setInterval 仅负责刷新显示 ----------
@@ -124,13 +158,52 @@ struct EarningTimerPage {
     }
     const now = Date.now();
     const elapsed = s.accumMs + (s.segmentStartTs > 0 ? now - s.segmentStartTs : 0);
+    // 实况窗规范：单个实况窗不超过 8 小时，到点自动结束（只生成记录，不自动入账）
+    if (elapsed >= MAX_EARNING_SESSION_MS) {
+      this.finishByLimit();
+      return;
+    }
     this.elapsedMs = elapsed;
     this.earnedDisplay = computeEarnedAmount(s, elapsed);
+    // 实况窗金额按分钟同步（暂停期间 elapsed 不变，不会触发）
+    const minute = Math.floor(elapsed / 60000);
+    if (minute !== this.lastLiveMinute) {
+      this.lastLiveMinute = minute;
+      EarningLiveView.refresh(this.context, s, elapsed, this.paused);
+    }
+    // 金额每整分钟脉冲跳动一次（进账节拍）
+    if (minute !== this.uiMinuteMark) {
+      this.uiMinuteMark = minute;
+      if (minute > 0) {
+        this.amountPulse = true;
+        setTimeout(() => {
+          this.amountPulse = false;
+        }, 360);
+      }
+    }
   }
 
   // ---------- 动作 ----------
 
+  // 接管一个已在进行中的会话（进程恢复/调度器自动开始/开始按钮防覆盖共用）
+  private adoptSession(sess: EarningSession): void {
+    this.runningSession = sess;
+    this.pageState = 'running';
+    this.paused = sess.segmentStartTs === 0;
+    this.refreshTick();
+    this.startTicking();
+    this.lastLiveMinute = Math.floor(this.elapsedMs / 60000);
+    EarningLiveView.start(this.context, sess, this.elapsedMs, this.paused);
+  }
+
   private async startSession(): Promise<void> {
+    // 定时调度器可能刚自动开始会话（同步轮询有 5 秒窗口）：接管而非覆盖，避免计时丢失
+    const existing = await loadEarningSession(this.context);
+    if (existing !== null) {
+      this.getUIContext().getPromptAction().showToast({ message: '已有进行中的计时，已为你接管', duration: 2000 });
+      this.adoptSession(existing);
+      return;
+    }
     let rate = 0;
     let totalAmount = 0;
     let fixedMinutes = 0;
@@ -163,10 +236,15 @@ struct EarningTimerPage {
       note: this.noteInput.trim(),
       startTs: now,
       accumMs: 0,
-      segmentStartTs: now
+      segmentStartTs: now,
+      scheduled: false,
+      scheduleEndTs: 0
     };
     this.runningSession = session;
-    await saveEarningSession(this.context, session);
+    const sessionSaved = await saveEarningSession(this.context, session);
+    if (!sessionSaved) {
+      this.getUIContext().getPromptAction().showToast({ message: '计时数据保存失败，退出应用可能丢失本次计时', duration: 2500 });
+    }
     // 当前输入保存为下次默认值
     const settings: EarningSettings = {
       mode: this.inputMode,
@@ -175,9 +253,14 @@ struct EarningTimerPage {
       fixedHours: parsePositiveInput(this.hoursInput) > 0 ? parsePositiveInput(this.hoursInput) : 4,
       overtimePolicy: this.overtimeStop ? 'stop' : 'continue',
       endAction: this.endAction,
-      defaultNote: this.noteInput.trim()
+      defaultNote: this.noteInput.trim(),
+      scheduleEnabled: this.scheduleEnabled,
+      scheduleStart: this.scheduleStart,
+      scheduleEnd: this.scheduleEnd,
+      scheduleWorkdayOnly: this.scheduleWorkdayOnly
     };
     await saveEarningSettings(this.context, settings);
+    this.savedSettings = settings;
     this.elapsedMs = 0;
     this.earnedDisplay = 0;
     this.paused = false;
@@ -185,6 +268,8 @@ struct EarningTimerPage {
     hapticTick();
     this.refreshTick();
     this.startTicking();
+    this.lastLiveMinute = 0;
+    EarningLiveView.start(this.context, session, 0, false);
   }
 
   private async pauseResume(): Promise<void> {
@@ -204,8 +289,13 @@ struct EarningTimerPage {
       this.paused = true;
     }
     hapticTick();
-    await saveEarningSession(this.context, s);
+    const saved = await saveEarningSession(this.context, s);
+    if (!saved) {
+      this.getUIContext().getPromptAction().showToast({ message: '暂停状态保存失败，请重试', duration: 2000 });
+    }
     this.refreshTick();
+    // 暂停/继续状态同步到实况窗胶囊
+    EarningLiveView.refresh(this.context, s, this.elapsedMs, this.paused);
   }
 
   private async endSession(): Promise<void> {
@@ -214,39 +304,88 @@ struct EarningTimerPage {
       return;
     }
     const now = Date.now();
-    let elapsed = s.accumMs;
-    if (s.segmentStartTs > 0) {
-      elapsed += now - s.segmentStartTs;
+    const record = createRecordFromSession(s, now);
+    // 先落历史记录，确认成功后才切换结算态：避免写入失败仍显示“已完成”
+    const recordSaved = await appendEarningRecord(this.context, record);
+    if (!recordSaved) {
+      this.getUIContext().getPromptAction().showToast({ message: '记录保存失败，请重试（计时未结束）', duration: 2500 });
+      return;
     }
-    const amount = Math.round(computeEarnedAmount(s, elapsed) * 100) / 100;
-    const record: EarningRecord = {
-      id: Date.now(),
-      startTime: s.startTs,
-      endTime: now,
-      durationMs: elapsed,
-      amount: amount,
-      mode: s.mode,
-      hourlyRate: s.hourlyRate,
-      fixedTotal: s.fixedTotal,
-      fixedMinutes: s.fixedMinutes,
-      note: s.note,
-      billId: 0
-    };
     let billId = 0;
     if (s.endAction === 'auto') {
       billId = await this.writeEarningBill(record);
       record.billId = billId;
+      if (billId > 0) {
+        // 记录先落盘（billId 为 0），入账成功后补写关联 id
+        await updateEarningRecordBill(this.context, record.id, billId);
+      } else {
+        this.getUIContext().getPromptAction().showToast({ message: '自动入账失败，可在结算页手动记一笔', duration: 2500 });
+      }
     }
-    await appendEarningRecord(this.context, record);
     await clearEarningSession(this.context);
     this.stopTicking();
+    EarningLiveView.stop();
     this.runningSession = null;
     this.historyRecords = [record, ...this.historyRecords];
     this.lastRecord = record;
     this.resultBillId = billId;
     this.paused = false;
     this.pageState = 'result';
+    this.playResultCountUp();
     hapticTick();
+  }
+
+  // 达到 8 小时上限自动结束：只生成赚钱记录，不自动入账（由用户在结算页确认）
+  private async finishByLimit(): Promise<void> {
+    if (this.limitFinishing) {
+      return;
+    }
+    this.limitFinishing = true;
+    this.stopTicking();
+    try {
+      const s = this.runningSession;
+      if (s === null) {
+        return;
+      }
+      // 与调度器并发时以后者为准：会话已被移除说明记录已生成，只切换结算态
+      const latest = await loadEarningSession(this.context);
+      if (latest === null) {
+        EarningLiveView.stop();
+        this.runningSession = null;
+        this.paused = false;
+        this.historyRecords = await loadEarningRecords(this.context);
+        const rec = this.historyRecords.length > 0 ? this.historyRecords[0] : null;
+        if (rec !== null && Date.now() - rec.endTime < 2 * 60000) {
+          this.lastRecord = rec;
+          this.resultBillId = rec.billId;
+          this.pageState = 'result';
+          this.playResultCountUp();
+        } else {
+          this.pageState = 'setup';
+        }
+        return;
+      }
+      const record = createRecordFromSession(s, Date.now());
+      const recordSaved = await appendEarningRecord(this.context, record);
+      if (!recordSaved) {
+        // 保持会话继续，下个 tick 重试；不切换到结算页以免虚假成功
+        this.getUIContext().getPromptAction().showToast({ message: '记录保存失败，稍后自动重试', duration: 2500 });
+        this.startTicking();
+        return;
+      }
+      await clearEarningSession(this.context);
+      EarningLiveView.stop();
+      this.runningSession = null;
+      this.historyRecords = [record, ...this.historyRecords];
+      this.lastRecord = record;
+      this.resultBillId = 0;
+      this.paused = false;
+      this.pageState = 'result';
+      this.playResultCountUp();
+      this.getUIContext().getPromptAction().showToast({ message: '已达单次计时上限（8 小时），已自动结束', duration: 2500 });
+    } finally {
+      this.limitFinishing = false;
+    }
   }
 
   // 把本次赚钱结果写成一笔「收入」账单（直接落库 + 信号通知首页刷新）
@@ -317,19 +456,124 @@ struct EarningTimerPage {
     });
   }
 
-  // 计时进行中返回：确认后再离开（计时数据已实时落盘）
+  // ---------- 定时自动计时 ----------
+
+  // 定时设置变化即时落盘（按当前表单 + 定时字段构建完整设置；
+  // 表单输入被清空时回退到已保存值，避免用硬编码兜底污染原设置）
+  private async persistSchedule(): Promise<void> {
+    const base = this.savedSettings ?? defaultEarningSettings();
+    const settings: EarningSettings = {
+      mode: this.inputMode,
+      hourlyRate: parsePositiveInput(this.rateInput) > 0 ? parsePositiveInput(this.rateInput) : base.hourlyRate,
+      fixedTotal: parsePositiveInput(this.totalInput) > 0 ? parsePositiveInput(this.totalInput) : base.fixedTotal,
+      fixedHours: parsePositiveInput(this.hoursInput) > 0 ? parsePositiveInput(this.hoursInput) : base.fixedHours,
+      overtimePolicy: this.overtimeStop ? 'stop' : 'continue',
+      endAction: this.endAction,
+      defaultNote: this.noteInput.trim(),
+      scheduleEnabled: this.scheduleEnabled,
+      scheduleStart: this.scheduleStart,
+      scheduleEnd: this.scheduleEnd,
+      scheduleWorkdayOnly: this.scheduleWorkdayOnly
+    };
+    this.savedSettings = settings;
+    await saveEarningSettings(this.context, settings);
+  }
+
+  private onScheduleToggle(isOn: boolean): void {
+    hapticTick();
+    this.scheduleEnabled = isOn;
+    this.persistSchedule();
+  }
+
+  private pickScheduleTime(isStart: boolean): void {
+    this.getUIContext().showTimePickerDialog({
+      selected: hhmmToDate(isStart ? this.scheduleStart : this.scheduleEnd),
+      useMilitaryTime: true,
+      onAccept: (value: TimePickerResult) => {
+        const picked = `${String(value.hour).padStart(2, '0')}:${String(value.minute).padStart(2, '0')}`;
+        if (isStart && picked >= this.scheduleEnd) {
+          this.getUIContext().getPromptAction().showToast({ message: '开始时间需早于结束时间', duration: 1800 });
+          return;
+        }
+        if (!isStart && picked <= this.scheduleStart) {
+          this.getUIContext().getPromptAction().showToast({ message: '结束时间需晚于开始时间', duration: 1800 });
+          return;
+        }
+        hapticTick();
+        if (isStart) {
+          this.scheduleStart = picked;
+        } else {
+          this.scheduleEnd = picked;
+        }
+        this.persistSchedule();
+      }
+    });
+  }
+
+  // ---------- 调度器同步：轮询本页之外（定时调度器）开始/结束的会话 ----------
+
+  private startSyncWatch(): void {
+    this.stopSyncWatch();
+    this.syncWatchTimer = setInterval(() => {
+      this.syncWithScheduler();
+    }, 5000);
+  }
+
+  private stopSyncWatch(): void {
+    if (this.syncWatchTimer >= 0) {
+      clearInterval(this.syncWatchTimer);
+      this.syncWatchTimer = -1;
+    }
+  }
+
+  private async syncWithScheduler(): Promise<void> {
+    const sess = await loadEarningSession(this.context);
+    const cur = this.runningSession;
+    if (sess !== null && cur === null) {
+      // 定时调度器已自动开始：进入计时态
+      this.adoptSession(sess);
+    } else if (sess === null && cur !== null) {
+      // 会话已被外部结束（定时到点或 8 小时上限）：展示结算
+      this.stopTicking();
+      EarningLiveView.stop();
+      this.runningSession = null;
+      this.paused = false;
+      this.historyRecords = await loadEarningRecords(this.context);
+      const latest = this.historyRecords.length > 0 ? this.historyRecords[0] : null;
+      if (latest !== null && Date.now() - latest.endTime < 2 * 60000) {
+        this.lastRecord = latest;
+        this.resultBillId = latest.billId;
+        this.pageState = 'result';
+        this.playResultCountUp();
+      } else {
+        this.pageState = 'setup';
+      }
+    }
+  }
+
+  // 计时进行中返回：三种离开方式（计时数据已实时落盘）
   private showLeaveDialog(): void {
     this.getUIContext().getPromptAction().showDialog({
       title: '计时进行中',
-      message: '离开后计时将继续进行，随时回来查看已赚金额',
+      message: '计时数据已实时保存，请选择离开方式',
       buttons: [
-        { text: '暂停并离开', color: $r('app.color.text_secondary') },
-        { text: '继续计时', color: this.brandMain }
+        { text: '继续计时并离开', color: this.brandMain },
+        { text: '暂停计时并离开', color: $r('app.color.text_secondary') },
+        { text: '结束计时并离开', color: $r('app.color.expense_red') }
       ]
     }).then((result) => {
       if (result.index === 0) {
-        this.pauseResume();
+        // 后台继续计时，随时回来查看
         this.pathStack.pop();
+      } else if (result.index === 1) {
+        this.pauseResume().then(() => {
+          this.pathStack.pop();
+        });
+      } else if (result.index === 2) {
+        // 结束计时：生成赚钱记录并按设置自动入账，再离开
+        this.endSession().then(() => {
+          this.pathStack.pop();
+        });
       }
     });
   }
@@ -433,6 +677,14 @@ struct EarningTimerPage {
       : `时薪 ¥${s.hourlyRate}/小时`;
   }
 
+  // 结算金额入场：从 0 弹性滚动到实际值
+  private playResultCountUp(): void {
+    this.resultShownAmount = 0;
+    this.getUIContext().animateTo({ duration: MotionDuration.COUNT_UP, curve: MotionCurves.SOFT }, () => {
+      this.resultShownAmount = this.resultAmount;
+    });
+  }
+
   // ---------- UI ----------
 
   @Builder
@@ -455,7 +707,7 @@ struct EarningTimerPage {
         .layoutWeight(1)
         .alignItems(HorizontalAlign.Center)
         .padding({ top: 14, bottom: 14 })
-        .borderRadius(16)
+        .borderRadius(AppRadius.LG)
         .backgroundColor(this.inputMode === 'hourly' ? this.brandTint : $r('app.color.card_bg'))
         .border({
           width: this.inputMode === 'hourly' ? 2 : 1,
@@ -496,7 +748,7 @@ struct EarningTimerPage {
         .layoutWeight(1)
         .alignItems(HorizontalAlign.Center)
         .padding({ top: 14, bottom: 14 })
-        .borderRadius(16)
+        .borderRadius(AppRadius.LG)
         .backgroundColor(this.inputMode === 'fixed' ? this.brandTint : $r('app.color.card_bg'))
         .border({
           width: this.inputMode === 'fixed' ? 2 : 1,
@@ -521,11 +773,13 @@ struct EarningTimerPage {
       }
       .width('100%')
       .margin({ bottom: 12 })
+      .transition(cardIn(0))
 
       // ===== 参数卡 =====
       Column() {
         if (this.inputMode === 'hourly') {
-          Text('时薪（元/小时）')
+          Column() {
+            Text('时薪（元/小时）')
             .fontSize(13)
             .fontWeight(FontWeight.Medium)
             .fontColor($r('app.color.text_primary'))
@@ -553,7 +807,7 @@ struct EarningTimerPage {
             .width('100%')
             .height(44)
             .fontSize(16)
-            .borderRadius(12)
+            .borderRadius(AppRadius.MD)
             .backgroundColor($r('app.color.card_bg'))
             .borderColor($r('app.color.border_color'))
             .borderWidth(1)
@@ -563,7 +817,11 @@ struct EarningTimerPage {
             .onChange((val: string) => {
               this.rateInput = val;
             })
+          }
+          .width('100%')
+          .transition(contentSwap())
         } else {
+          Column() {
           Row() {
             Column() {
               Text('约定总价（元）')
@@ -574,7 +832,7 @@ struct EarningTimerPage {
                 .width('100%')
                 .height(44)
                 .fontSize(16)
-                .borderRadius(12)
+                .borderRadius(AppRadius.MD)
                 .backgroundColor($r('app.color.card_bg'))
                 .borderColor($r('app.color.border_color'))
                 .borderWidth(1)
@@ -600,7 +858,7 @@ struct EarningTimerPage {
                 .width('100%')
                 .height(44)
                 .fontSize(16)
-                .borderRadius(12)
+                .borderRadius(AppRadius.MD)
                 .backgroundColor($r('app.color.card_bg'))
                 .borderColor($r('app.color.border_color'))
                 .borderWidth(1)
@@ -650,7 +908,10 @@ struct EarningTimerPage {
                 this.overtimeStop = true;
               })
           }
+            .width('100%')
+          }
           .width('100%')
+          .transition(contentSwap())
         }
 
         Text('备注（如：周末兼职）')
@@ -664,7 +925,7 @@ struct EarningTimerPage {
           .width('100%')
           .height(44)
           .fontSize(16)
-          .borderRadius(12)
+          .borderRadius(AppRadius.MD)
           .backgroundColor($r('app.color.card_bg'))
           .borderColor($r('app.color.border_color'))
           .borderWidth(1)
@@ -725,9 +986,122 @@ struct EarningTimerPage {
       .width('100%')
       .padding(16)
       .backgroundColor($r('app.color.card_bg'))
-      .borderRadius(18)
+      .borderRadius(AppRadius.XL)
       .border({ width: 1, color: $r('app.color.border_color') })
       .margin({ bottom: 14 })
+      .transition(cardIn(70))
+
+      // ===== 定时自动计时 =====
+      Column() {
+        Row() {
+          Column() {
+            Text('定时自动计时')
+              .fontSize(15)
+              .fontWeight(FontWeight.Bold)
+              .fontColor($r('app.color.text_primary'))
+            Text(this.scheduleEnabled
+              ? `每天 ${this.scheduleStart} 自动开始，${this.scheduleEnd} 自动结束`
+              : '到点自动开始/结束计时，仅应用运行时生效')
+              .fontSize(12)
+              .fontColor($r('app.color.text_secondary'))
+              .margin({ top: 3 })
+          }
+          .alignItems(HorizontalAlign.Start)
+          .layoutWeight(1)
+
+          Toggle({ type: ToggleType.Switch, isOn: this.scheduleEnabled })
+            .selectedColor(this.brandMain)
+            .onChange((isOn: boolean) => {
+              this.onScheduleToggle(isOn);
+            })
+        }
+        .width('100%')
+
+        if (this.scheduleEnabled) {
+          Column() {
+            Divider()
+            .color($r('app.color.border_color'))
+            .margin({ top: 12, bottom: 4 })
+
+          Row() {
+            Text('开始时间')
+              .fontSize(14)
+              .fontColor($r('app.color.text_primary'))
+              .layoutWeight(1)
+            Text(this.scheduleStart)
+              .fontSize(14)
+              .fontWeight(FontWeight.Medium)
+              .fontColor(this.brandMain)
+              .padding({ left: 8, right: 8, top: 4, bottom: 4 })
+              .onClick(() => {
+                this.pickScheduleTime(true);
+              })
+          }
+          .width('100%')
+          .padding({ top: 10, bottom: 4 })
+
+          Row() {
+            Text('结束时间')
+              .fontSize(14)
+              .fontColor($r('app.color.text_primary'))
+              .layoutWeight(1)
+            Text(this.scheduleEnd)
+              .fontSize(14)
+              .fontWeight(FontWeight.Medium)
+              .fontColor(this.brandMain)
+              .padding({ left: 8, right: 8, top: 4, bottom: 4 })
+              .onClick(() => {
+                this.pickScheduleTime(false);
+              })
+          }
+          .width('100%')
+          .padding({ top: 4, bottom: 4 })
+
+          Row() {
+            Text('重复')
+              .fontSize(14)
+              .fontColor($r('app.color.text_primary'))
+              .layoutWeight(1)
+            Text('每天')
+              .fontSize(12)
+              .fontWeight(FontWeight.Medium)
+              .fontColor(!this.scheduleWorkdayOnly ? $r('app.color.text_white') : $r('app.color.text_primary'))
+              .padding({ left: 12, right: 12, top: 5, bottom: 5 })
+              .backgroundColor(!this.scheduleWorkdayOnly ? this.brandMain : $r('app.color.category_btn_bg'))
+              .borderRadius(14)
+              .margin({ right: 8 })
+              .onClick(() => {
+                hapticTick();
+                this.scheduleWorkdayOnly = false;
+                this.persistSchedule();
+              })
+            Text('仅工作日')
+              .fontSize(12)
+              .fontWeight(FontWeight.Medium)
+              .fontColor(this.scheduleWorkdayOnly ? $r('app.color.text_white') : $r('app.color.text_primary'))
+              .padding({ left: 12, right: 12, top: 5, bottom: 5 })
+              .backgroundColor(this.scheduleWorkdayOnly ? this.brandMain : $r('app.color.category_btn_bg'))
+              .borderRadius(14)
+              .onClick(() => {
+                hapticTick();
+                this.scheduleWorkdayOnly = true;
+                this.persistSchedule();
+              })
+          }
+          .width('100%')
+          .padding({ top: 6, bottom: 2 })
+          }
+          .width('100%')
+          .transition(contentSwap())
+        }
+      }
+      .width('100%')
+      .padding(16)
+      .backgroundColor($r('app.color.card_bg'))
+      .borderRadius(AppRadius.XL)
+      .border({ width: 1, color: $r('app.color.border_color') })
+      .margin({ bottom: 14 })
+      .transition(cardIn(140))
 
       // ===== 开始按钮 =====
       Text('开始赚钱')
@@ -738,7 +1112,7 @@ struct EarningTimerPage {
         .textAlign(TextAlign.Center)
         .padding({ top: 15, bottom: 15 })
         .backgroundColor(this.brandMain)
-        .borderRadius(16)
+        .borderRadius(AppRadius.LG)
         .scale({
           x: this.pressedChipKey === 'start' ? 0.97 : 1,
           y: this.pressedChipKey === 'start' ? 0.97 : 1
@@ -755,6 +1129,7 @@ struct EarningTimerPage {
           this.startSession();
         })
         .margin({ bottom: 20 })
+        .transition(cardIn(210))
     }
     .width('100%')
   }
@@ -768,17 +1143,25 @@ struct EarningTimerPage {
           .fontSize(13)
           .fontColor(this.paused ? $r('app.color.text_secondary') : $r('app.color.income_gold'))
           .margin({ top: 4 })
+          .animation({ duration: MotionDuration.BASE })
 
         Text('¥' + this.earnedDisplay.toFixed(2))
           .fontSize(48)
           .fontWeight(FontWeight.Bold)
           .fontColor($r('app.color.income_gold'))
+          .fontFeature('"tnum" on')
           .margin({ top: 6 })
+          .scale({
+            x: this.amountPulse ? 1.06 : 1,
+            y: this.amountPulse ? 1.06 : 1
+          })
+          .animation({ duration: MotionDuration.PULSE, curve: MotionCurves.BOUNCY })
 
         Text(formatDurationHMS(this.elapsedMs))
           .fontSize(18)
           .fontWeight(FontWeight.Medium)
           .fontColor($r('app.color.text_primary'))
+          .fontFeature('"tnum" on')
           .margin({ top: 6 })
 
         if (this.plannedMs() > 0) {
@@ -790,6 +1173,7 @@ struct EarningTimerPage {
             .width('100%')
             .height(8)
             .color($r('app.color.income_gold'))
+            .animation({ duration: MotionDuration.BASE, curve: Curve.EaseOut })
             .margin({ top: 14 })
 
           Text(this.fixedStatusText())
@@ -818,9 +1202,16 @@ struct EarningTimerPage {
       .width('100%')
       .padding(16)
       .backgroundColor($r('app.color.card_bg'))
-      .borderRadius(18)
+      .borderRadius(AppRadius.XL)
       .border({ width: 1, color: $r('app.color.border_color') })
       .margin({ bottom: 14 })
+      .scale({
+        x: this.paused ? 0.985 : 1,
+        y: this.paused ? 0.985 : 1
+      })
+      .opacity(this.paused ? 0.9 : 1)
+      .animation({ duration: MotionDuration.BASE, curve: MotionCurves.SOFT })
+      .transition(cardIn(0))
 
       // ===== 操作行 =====
       Row() {
@@ -832,7 +1223,7 @@ struct EarningTimerPage {
           .layoutWeight(1)
           .padding({ top: 14, bottom: 14 })
           .backgroundColor($r('app.color.card_bg'))
-          .borderRadius(16)
+          .borderRadius(AppRadius.LG)
           .border({ width: 1, color: $r('app.color.border_color') })
           .scale({
             x: this.pressedChipKey === 'pause' ? 0.97 : 1,
@@ -861,7 +1252,7 @@ struct EarningTimerPage {
           .layoutWeight(1)
           .padding({ top: 14, bottom: 14 })
           .backgroundColor($r('app.color.expense_red'))
-          .borderRadius(16)
+          .borderRadius(AppRadius.LG)
           .scale({
             x: this.pressedChipKey === 'end' ? 0.97 : 1,
             y: this.pressedChipKey === 'end' ? 0.97 : 1
@@ -880,11 +1271,13 @@ struct EarningTimerPage {
       }
       .width('100%')
       .margin({ bottom: 10 })
+      .transition(cardIn(80))
 
       Text('切到后台或锁屏都不会中断计时')
         .fontSize(12)
         .fontColor($r('app.color.text_secondary'))
         .margin({ bottom: 20 })
+        .transition(cardIn(160))
     }
     .width('100%')
   }
@@ -902,10 +1295,11 @@ struct EarningTimerPage {
           .fontColor($r('app.color.text_secondary'))
           .margin({ top: 8 })
 
-        Text('¥' + this.resultAmount.toFixed(2))
+        Text('¥' + this.resultShownAmount.toFixed(2))
           .fontSize(44)
           .fontWeight(FontWeight.Bold)
           .fontColor($r('app.color.income_gold'))
+          .fontFeature('"tnum" on')
           .margin({ top: 4 })
 
         Text(this.resultNote)
@@ -927,6 +1321,7 @@ struct EarningTimerPage {
               .fontSize(16)
               .fontWeight(FontWeight.Bold)
               .fontColor($r('app.color.text_primary'))
+              .fontFeature('"tnum" on')
               .margin({ top: 2 })
           }
           .alignItems(HorizontalAlign.Start)
@@ -940,6 +1335,7 @@ struct EarningTimerPage {
               .fontSize(16)
               .fontWeight(FontWeight.Bold)
               .fontColor($r('app.color.text_primary'))
+              .fontFeature('"tnum" on')
               .margin({ top: 2 })
           }
           .alignItems(HorizontalAlign.Start)
@@ -964,9 +1360,10 @@ struct EarningTimerPage {
       .width('100%')
       .padding(16)
       .backgroundColor($r('app.color.card_bg'))
-      .borderRadius(18)
+      .borderRadius(AppRadius.XL)
       .border({ width: 1, color: $r('app.color.border_color') })
       .margin({ bottom: 14 })
+      .transition(cardIn(0))
 
       // ===== 入账区 =====
       if (this.resultBillId > 0) {
@@ -982,13 +1379,15 @@ struct EarningTimerPage {
         .justifyContent(FlexAlign.Center)
         .padding({ top: 14, bottom: 14 })
         .backgroundColor($r('app.color.category_btn_bg'))
-        .borderRadius(16)
+        .borderRadius(AppRadius.LG)
         .margin({ bottom: 14 })
+        .transition(contentSwap())
       } else if (this.endAction === 'none') {
         Text('本次仅计时，未记入账本')
           .fontSize(13)
           .fontColor($r('app.color.text_secondary'))
           .margin({ bottom: 14 })
+          .transition(contentSwap())
       } else {
         Text('记一笔收入')
           .fontSize(16)
@@ -998,7 +1397,7 @@ struct EarningTimerPage {
           .textAlign(TextAlign.Center)
           .padding({ top: 14, bottom: 14 })
           .backgroundColor($r('app.color.income_gold'))
-          .borderRadius(16)
+          .borderRadius(AppRadius.LG)
           .scale({
             x: this.pressedChipKey === 'record_bill' ? 0.97 : 1,
             y: this.pressedChipKey === 'record_bill' ? 0.97 : 1
@@ -1015,6 +1414,7 @@ struct EarningTimerPage {
             this.recordBillFromResult();
           })
           .margin({ bottom: 14 })
+          .transition(contentSwap())
       }
 
       // ===== 操作行 =====
@@ -1027,7 +1427,7 @@ struct EarningTimerPage {
           .layoutWeight(1)
           .padding({ top: 14, bottom: 14 })
           .backgroundColor($r('app.color.card_bg'))
-          .borderRadius(16)
+          .borderRadius(AppRadius.LG)
           .border({ width: 1, color: $r('app.color.border_color') })
           .scale({
             x: this.pressedChipKey === 'again' ? 0.97 : 1,
@@ -1057,7 +1457,7 @@ struct EarningTimerPage {
           .layoutWeight(1)
           .padding({ top: 14, bottom: 14 })
           .backgroundColor(this.brandMain)
-          .borderRadius(16)
+          .borderRadius(AppRadius.LG)
           .scale({
             x: this.pressedChipKey === 'done' ? 0.97 : 1,
             y: this.pressedChipKey === 'done' ? 0.97 : 1
@@ -1076,6 +1476,7 @@ struct EarningTimerPage {
       }
       .width('100%')
       .margin({ bottom: 20 })
+      .transition(cardIn(180))
     }
     .width('100%')
   }
@@ -1104,6 +1505,7 @@ struct EarningTimerPage {
             .fontSize(17)
             .fontWeight(FontWeight.Bold)
             .fontColor($r('app.color.income_gold'))
+            .fontFeature('"tnum" on')
             .margin({ top: 2 })
         }
         .alignItems(HorizontalAlign.Start)
@@ -1117,6 +1519,7 @@ struct EarningTimerPage {
             .fontSize(15)
             .fontWeight(FontWeight.Bold)
             .fontColor($r('app.color.text_primary'))
+            .fontFeature('"tnum" on')
             .margin({ top: 4 })
         }
         .alignItems(HorizontalAlign.Start)
@@ -1138,9 +1541,10 @@ struct EarningTimerPage {
       .width('100%')
       .padding(14)
       .backgroundColor($r('app.color.card_bg'))
-      .borderRadius(16)
+      .borderRadius(AppRadius.LG)
       .border({ width: 1, color: $r('app.color.border_color') })
       .margin({ bottom: 10 })
+      .transition(cardIn(0))
 
       if (this.historyRecords.length === 0) {
         Column() {
@@ -1156,8 +1560,9 @@ struct EarningTimerPage {
         .alignItems(HorizontalAlign.Center)
         .padding({ top: 26, bottom: 26 })
         .backgroundColor($r('app.color.card_bg'))
-        .borderRadius(18)
+        .borderRadius(AppRadius.XL)
         .border({ width: 1, color: $r('app.color.border_color') })
+        .transition(contentSwap())
       } else {
         ForEach(this.historyRecords, (item: EarningRecord) => {
           Row() {
@@ -1170,6 +1575,7 @@ struct EarningTimerPage {
                 (item.billId > 0 ? ' · 已入账' : ''))
                 .fontSize(12)
                 .fontColor($r('app.color.text_secondary'))
+                .fontFeature('"tnum" on')
                 .margin({ top: 3 })
             }
             .alignItems(HorizontalAlign.Start)
@@ -1179,11 +1585,14 @@ struct EarningTimerPage {
               .fontSize(15)
               .fontWeight(FontWeight.Bold)
               .fontColor($r('app.color.income_gold'))
+              .fontFeature('"tnum" on')
 
             SymbolGlyph($r('sys.symbol.trash'))
               .fontSize(16)
               .fontColor([$r('app.color.text_secondary')])
+              .accessibilityText('删除这条赚钱记录')
               .margin({ left: 12 })
+              .attributeModifier(PRESS_FEEDBACK)
               .onClick(() => {
                 this.removeRecord(item.id);
               })
@@ -1194,6 +1603,7 @@ struct EarningTimerPage {
           .borderRadius(14)
           .border({ width: 1, color: $r('app.color.border_color') })
           .margin({ bottom: 8 })
+          .transition(cardIn(0))
         }, (item: EarningRecord) =>
         item.id.toString() + '_' + item.amount.toFixed(2) + '_' + item.billId.toString())
       }
@@ -1211,6 +1621,7 @@ struct EarningTimerPage {
               .fontSize(24)
               .fontWeight(FontWeight.Bold)
               .fontColor([$r('app.color.text_primary')])
+              .accessibilityText('返回')
               .scale({
                 x: this.pressedChipKey === 'back' ? 0.8 : 1,
                 y: this.pressedChipKey === 'back' ? 0.8 : 1
@@ -1246,6 +1657,7 @@ struct EarningTimerPage {
                 .padding({ left: 8, right: 8, top: 3, bottom: 3 })
                 .backgroundColor($r('app.color.category_btn_bg'))
                 .borderRadius(10)
+                .transition(popIn(0))
             }
           }
           .width('100%')

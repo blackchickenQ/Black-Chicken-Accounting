@@ -17,56 +17,56 @@ interface IntroPageDef {
   lines: string[];     // 详细说明行
 }
 
-// 5 页详细引导：欢迎 → 记账成长 → 任务场景 → 攒钱玩法 → 数据隐私
+// 从生活费规划出发，先介绍最常用的三个操作。
 const INTRO_PAGES: IntroPageDef[] = [
   {
-    image: $r('app.media.foreground'),
-    title: '欢迎使用乌鸡记账',
-    subtitle: '一个会陪你成长的记账本',
-    lines: [
-      '记账只需几秒：金额、分类、账户一键完成',
-      '多账本管理，支持微信 / 支付宝账单导入',
-      '底部五个标签页：记账 · 统计 · 账单 · 财富 · 我的'
-    ]
-  },
-  {
-    image: $r('app.media.chick_stage1'),
-    title: '记一笔账，喂大你的小鸡',
-    subtitle: '每一笔记录都会化作成长值',
-    lines: [
-      '每记一笔账 +5 成长值，连续记账最高享 2 倍加成',
-      '小鸡会随成长值进化：蛋 → 破壳 → 雏鸡 → 乌鸡 → 金乌鸡',
-      '成长值可在「我的 → 小鸡养成」中查看'
-    ]
-  },
-  {
     image: $r('app.media.chick_stage3'),
-    title: '做任务，赚鸡蛋币',
-    subtitle: '给小鸡安个漂亮的家吧',
+    title: '生活费能撑到下次到账吗？',
+    subtitle: '欢迎使用乌鸡记账',
     lines: [
-      '每日任务：记账、存钱、喂鸡都能赚鸡蛋币',
-      '鸡窝装修：樱花庭院、星空月夜、黄金宫殿等你解锁',
-      '任务每天 0 点刷新，记得每天来看看小鸡'
+      '在「到款前」选到账日，填手头余额或勾选账户',
+      '预留房租、还款和储蓄，再试算一笔消费够不够',
+      '在「本周分类」分配餐饮和出行开销，也可以单独设月预算'
+    ]
+  },
+  {
+    image: $r('app.media.chick_stage2'),
+    title: '从一顿饭开始',
+    subtitle: '食堂、出行、学习，点一下就能填金额',
+    lines: [
+      '收到生活费时，点「生活费」记一笔收入',
+      '点「记一笔」也能拍小票、用语音或计算器',
+      '去「统计」点分类，看看这周的钱花在了哪里'
     ]
   },
   {
     image: $r('app.media.chick_stage5'),
-    title: '攒钱也可以很上瘾',
-    subtitle: '「财富」页里有你的攒钱工具箱',
+    title: '攒一笔毕业旅行费',
+    subtitle: '在「财富」里管理账户和目标',
     lines: [
-      '存钱目标：为想买的大件制定计划，一键存入',
-      '52 周 / 30 天阶梯挑战，可选将存入计入收支账单',
-      '愿望清单：想买的先冷静 30 天，防止冲动消费'
+      '添加校园卡、微信等资金账户，一起查看余额和负债',
+      '给存钱目标设置截止日期，看看每天需要存多少',
+      '预留金额不会自动存入，实际存钱后再去目标里记录'
+    ]
+  },
+  {
+    image: $r('app.media.chick_stage4'),
+    title: '和小鸡一起成长',
+    subtitle: '记录每一笔，小鸡也会慢慢长大',
+    lines: [
+      '记账能获得成长值，连续记账还有额外加成',
+      '完成记账、存钱和喂鸡任务可以赚鸡蛋币',
+      '用鸡蛋币装扮小鸡的家，任务每天刷新'
     ]
   },
   {
     image: $r('app.media.foreground'),
-    title: '数据只属于你',
-    subtitle: '隐私与安心同样重要',
+    title: '保管好自己的账本',
+    subtitle: '在「我的」里管理数据和隐私',
     lines: [
-      '所有账单仅保存在手机本地，不上传服务器',
-      '可开启隐私锁与指纹解锁保护账本',
-      '支持账单导出与回收站找回，数据不丢失'
+      '日常和旅行可以分开记，每个账本都有独立预算',
+      '开启隐私锁，误删的账单可以去回收站找回',
+      '更换设备前记得备份，保管好备份文件'
     ]
   }
 ];
@@ -166,8 +166,8 @@ struct GuideIntroPage {
                 .scale({ x: this.imageBreath, y: this.imageBreath })
             }
             .transition(TransitionEffect.OPACITY
-              .combine(TransitionEffect.scale({ x: 0.35, y: 0.35 }))
-              .animation({ duration: 500, curve: AnimationConfig.SPRING }))
+              .animation({ duration: 500, curve: AnimationConfig.SPRING })
+              .combine(TransitionEffect.scale({ x: 0.35, y: 0.35 })))
 
             Text(INTRO_PAGES[p].title)
               .fontSize(24)
@@ -175,16 +175,16 @@ struct GuideIntroPage {
               .fontColor($r('app.color.text_primary'))
               .margin({ top: 22 })
               .transition(TransitionEffect.OPACITY
-                .combine(TransitionEffect.translate({ y: 18 }))
-                .animation({ delay: 90, duration: 420, curve: AnimationConfig.SPRING }))
+                .animation({ delay: 90, duration: 420, curve: AnimationConfig.SPRING })
+                .combine(TransitionEffect.translate({ y: 18 })))
 
             Text(INTRO_PAGES[p].subtitle)
               .fontSize(14)
               .fontColor($r('app.color.text_secondary'))
               .margin({ top: 8 })
               .transition(TransitionEffect.OPACITY
-                .combine(TransitionEffect.translate({ y: 14 }))
-                .animation({ delay: 150, duration: 420, curve: AnimationConfig.SPRING }))
+                .animation({ delay: 150, duration: 420, curve: AnimationConfig.SPRING })
+                .combine(TransitionEffect.translate({ y: 14 })))
 
             // 详细说明行：逐条交错弹入
             Column() {
@@ -206,8 +206,8 @@ struct GuideIntroPage {
                 .width('100%')
                 .margin({ top: 12 })
                 .transition(TransitionEffect.OPACITY
-                  .combine(TransitionEffect.translate({ y: 16 }))
-                  .animation({ delay: 210 + idx * 80, duration: 420, curve: AnimationConfig.SPRING }))
+                  .animation({ delay: 210 + idx * 80, duration: 420, curve: AnimationConfig.SPRING })
+                  .combine(TransitionEffect.translate({ y: 16 })))
               }, (line: string, idx: number) => `${p}_${idx}`)
             }
             .width('100%')
@@ -220,13 +220,13 @@ struct GuideIntroPage {
           .transition(TransitionEffect.asymmetric(
             // 入场：整体上浮 + 轻微放大淡入（弹簧回弹）
             TransitionEffect.OPACITY
+              .animation({ duration: 450, curve: AnimationConfig.SPRING })
               .combine(TransitionEffect.translate({ y: 30 }))
-              .combine(TransitionEffect.scale({ x: 0.88, y: 0.88 }))
-              .animation({ duration: 450, curve: AnimationConfig.SPRING }),
+              .combine(TransitionEffect.scale({ x: 0.88, y: 0.88 })),
             // 退场：快速左滑淡出，给新页让位
             TransitionEffect.OPACITY
-              .combine(TransitionEffect.translate({ x: -46 }))
               .animation({ duration: 200, curve: Curve.EaseIn })
+              .combine(TransitionEffect.translate({ x: -46 }))
           ))
         }, (p: number) => `page_${p}`)
       }

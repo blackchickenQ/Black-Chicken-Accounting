@@ -1,6 +1,7 @@
 import { BillItem, AnimationConfig, Padding } from './Index';
 import { MotionCurves } from '../common/Motion';
 import { BrandSignals } from '../common/V2Signals';
+import { countsAsIncome, txnSign } from '../common/TxnType';
 
 
 interface CalendarDay {
@@ -17,14 +18,35 @@ export struct CalendarTab {
   @Param bills: BillItem[] = [];
   // 嵌入账单页模式：去掉自身左右边距与背景（由外层容器提供）
   @Param embedded: boolean = false;
+  @Param initialMonth: number = 0;
+  @Param onMonthChanged: (year: number, month: number) => void = () => {};
 
   @Local currentYear: number = 0;
   @Local currentMonth: number = 0;
   @Local selectedDay: number = 0;
-  @Local selectedDateStr: string = '';
-  @Local dayBills: BillItem[] = [];
-  @Local calendarDays: CalendarDay[] = [];
-  @Local refreshKey: number = 0;
+  private active: boolean = false;
+  @Local gridShift: number = 0;
+
+  @Computed get selectedDateStr(): string {
+    return this.formatDateStr(this.currentYear, this.currentMonth, this.selectedDay);
+  }
+
+  @Computed get billsByDay(): Map<number, BillItem[]> {
+    const groups = new Map<number, BillItem[]>();
+    for (const bill of this.bills) {
+      const date = new Date(bill.date);
+      const key = date.setHours(0, 0, 0, 0);
+      const group = groups.get(key);
+      if (group) group.push(bill);
+      else groups.set(key, [bill]);
+    }
+    return groups;
+  }
+
+  @Computed get dayBills(): BillItem[] {
+    const key = new Date(this.currentYear, this.currentMonth, this.selectedDay).getTime();
+    return (this.billsByDay.get(key) || []).slice().sort((a: BillItem, b: BillItem) => b.date - a.date);
+  }
 
   // 日历网格动画状态
   @Local gridOpacity: number = 0;
@@ -46,14 +68,17 @@ export struct CalendarTab {
 
   aboutToAppear(): void {
     const today = new Date();
-    this.currentYear = today.getFullYear();
-    this.currentMonth = today.getMonth();
-    this.selectedDay = today.getDate();
-    this.selectedDateStr = this.formatDateStr(this.currentYear, this.currentMonth, this.selectedDay);
-    this.updateCalendar();
-    this.updateDayBills(this.selectedDateStr);
-    // 初始动画
-    animateTo({ curve: AnimationConfig.SPRING_SOFT }, () => {
+    const viewed = this.initialMonth ? new Date(this.initialMonth) : today;
+    this.currentYear = viewed.getFullYear();
+    this.currentMonth = viewed.getMonth();
+    this.selectedDay = this.currentYear === today.getFullYear() && this.currentMonth === today.getMonth()
+      ? today.getDate() : 1;
+    this.active = true;
+  }
+
+  private showCalendar(): void {
+    this.getUIContext().animateTo({ curve: MotionCurves.SOFT }, () => {
+      this.gridShift = 0;
       this.gridScale = 1;
       this.gridOpacity = 1;
       this.listScale = 1;
@@ -67,7 +92,7 @@ export struct CalendarTab {
     return `${year}-${m}-${d}`;
   }
 
-  updateCalendar(): void {
+  @Computed get calendarDays(): CalendarDay[] {
     const year = this.currentYear;
     const month = this.currentMonth;
     const firstDate = new Date(year, month, 1);
@@ -90,58 +115,45 @@ export struct CalendarTab {
         day,
         isCurrentMonth: (y === year && m === month),
         isToday: (y === today.getFullYear() && m === today.getMonth() && day === today.getDate()),
-        hasBill: this.hasBillOnDate(y, m, day)
+        hasBill: this.billsByDay.has(d.getTime())
       });
     }
 
-    this.calendarDays = days;
-    this.refreshKey++;
+    return days;
   }
 
-  hasBillOnDate(year: number, month: number, day: number): boolean {
-    return this.bills.some(bill => {
-      const d = new Date(bill.date);
-      return d.getFullYear() === year && d.getMonth() === month && d.getDate() === day;
+  aboutToDisappear(): void {
+    this.active = false;
+  }
+
+  private changeDate(target: Date): void {
+    if (this.gridOpacity < 0.5) return;
+    const direction: number = target.getTime() < new Date(this.currentYear, this.currentMonth, this.selectedDay).getTime() ? -1 : 1;
+    this.getUIContext().animateTo({
+      duration: 120,
+      curve: Curve.EaseIn,
+      onFinish: () => {
+        if (!this.active) return;
+        this.currentYear = target.getFullYear();
+        this.currentMonth = target.getMonth();
+        this.selectedDay = target.getDate();
+        this.onMonthChanged(this.currentYear, this.currentMonth + 1);
+        this.gridShift = direction * 20;
+        this.showCalendar();
+      }
+    }, () => {
+      this.gridShift = -direction * 20;
+      this.gridOpacity = 0;
+      this.gridScale = 0.97;
+      this.listOpacity = 0;
+      this.listScale = 0.98;
     });
   }
 
   switchMonth(delta: number): void {
-    if (this.gridOpacity < 0.5) return;
-
-    animateTo({ duration: 100, curve: Curve.EaseIn }, () => {
-      this.gridOpacity = 0;
-      this.gridScale = 0.85;
-      this.listOpacity = 0;    // ✅ 新增
-      this.listScale = 0.9;
-    });
-
-    setTimeout(() => {
-      let newYear = this.currentYear;
-      let newMonth = this.currentMonth + delta;
-      if (newMonth < 0) {
-        newMonth = 11;
-        newYear--;
-      } else if (newMonth > 11) {
-        newMonth = 0;
-        newYear++;
-      }
-      this.currentYear = newYear;
-      this.currentMonth = newMonth;
-
-      const maxDay = new Date(this.currentYear, this.currentMonth + 1, 0).getDate();
-      if (this.selectedDay > maxDay) this.selectedDay = maxDay;
-      this.selectedDateStr = this.formatDateStr(this.currentYear, this.currentMonth, this.selectedDay);
-
-      this.updateCalendar();
-      this.updateDayBills(this.selectedDateStr);
-
-      animateTo({ curve: AnimationConfig.SPRING_SOFT }, () => {
-        this.gridOpacity = 1;
-        this.gridScale = 1;
-        this.listOpacity = 1;   // ✅ 新增
-        this.listScale = 1;     // ✅ 新增
-      });
-    }, 120);
+    const month = this.currentMonth + delta;
+    const maxDay = new Date(this.currentYear, month + 1, 0).getDate();
+    this.changeDate(new Date(this.currentYear, month, Math.min(this.selectedDay, maxDay)));
   }
 
   prevMonth(): void {
@@ -162,77 +174,26 @@ export struct CalendarTab {
 
   // 回到今天
   goToday(): void {
-    if (this.gridOpacity < 0.5) return;
-    if (this.isOnToday()) return;
-
-    animateTo({ duration: 100, curve: Curve.EaseIn }, () => {
-      this.gridOpacity = 0;
-      this.gridScale = 0.85;
-      this.listOpacity = 0;
-      this.listScale = 0.9;
-    });
-
-    setTimeout(() => {
-      const today = new Date();
-      this.currentYear = today.getFullYear();
-      this.currentMonth = today.getMonth();
-      this.selectedDay = today.getDate();
-      this.selectedDateStr = this.formatDateStr(this.currentYear, this.currentMonth, this.selectedDay);
-
-      this.updateCalendar();
-      this.updateDayBills(this.selectedDateStr);
-
-      animateTo({ curve: AnimationConfig.SPRING_SOFT }, () => {
-        this.gridOpacity = 1;
-        this.gridScale = 1;
-        this.listOpacity = 1;
-        this.listScale = 1;
-      });
-    }, 120);
+    if (!this.isOnToday()) this.changeDate(new Date());
   }
 
-  // ✅ 修改：点击日期时对账单列表做动画
   selectDay(day: number): void {
-    // 1. 列表淡出缩小
-    animateTo({ duration: 150, curve: Curve.EaseIn }, () => {
-      this.listOpacity = 0;
-      this.listScale = 0.9;
+    if (this.selectedDay === day || this.gridOpacity < 0.5) return;
+    this.selectedDay = day;
+    this.listOpacity = 0.65;
+    this.listScale = 0.98;
+    this.getUIContext().animateTo({ curve: MotionCurves.SOFT }, () => {
+      this.listOpacity = 1;
+      this.listScale = 1;
     });
-
-    // 2. 更新数据（延迟，等待淡出完成）
-    setTimeout(() => {
-      this.selectedDay = day;
-      this.selectedDateStr = this.formatDateStr(this.currentYear, this.currentMonth, day);
-      this.updateDayBills(this.selectedDateStr);
-      this.updateCalendar();
-
-      // 3. 列表弹性弹入
-      animateTo({ curve: AnimationConfig.SPRING }, () => {
-        this.listOpacity = 1;
-        this.listScale = 1;
-      });
-    }, 160);
-  }
-
-  updateDayBills(dateStr: string): void {
-    const parts = dateStr.split('-');
-    const year = parseInt(parts[0]);
-    const month = parseInt(parts[1]) - 1;
-    const day = parseInt(parts[2]);
-
-    this.dayBills = this.bills.filter(bill => {
-      const d = new Date(bill.date);
-      return d.getFullYear() === year && d.getMonth() === month && d.getDate() === day;
-    });
-    this.dayBills.sort((a, b) => b.date - a.date);
   }
 
   formatAmount(bill: BillItem): string {
-    return (bill.type === '收入' ? '+' : '-') + '¥' + bill.amount.toFixed(2);
+    return txnSign(bill.type, bill.txnType) + '¥' + bill.amount.toFixed(2);
   }
 
   getAmountColor(bill: BillItem): ResourceColor {
-    return bill.type === '收入' ? $r('app.color.income_gold') : $r('app.color.expense_red');
+    return countsAsIncome(bill.type, bill.txnType) ? $r('app.color.income_gold') : $r('app.color.expense_red');
   }
 
   getRootPadding(): Padding {
@@ -259,12 +220,6 @@ export struct CalendarTab {
   private rootW: number = 0;
   private rootH: number = 0;
 
-  // ---------- 卡片弹性间距（内嵌列表 / 放大面板各自独立） ----------
-  @Local inlineGapStretch: number = 0;
-  @Local panelGapStretch: number = 0;
-  private inlineCenterIdx: number = 0;
-  private panelCenterIdx: number = 0;
-
   openBillPanel(): void {
     const panelW = this.rootW * 0.88;
     const panelH = this.rootH * 0.68;
@@ -286,26 +241,26 @@ export struct CalendarTab {
   }
 
   @Builder
-  DayBillRow(item: BillItem, isPanel: boolean, idx: number) {
+  DayBillRow(row: RepeatItem<BillItem>) {
     Row() {
       // 收支色点：红=支出 橙黄=收入（与列表模式一致）
       Column() { }
       .width(8)
       .height(8)
       .borderRadius(4)
-      .backgroundColor(item.type === '收入' ?
+      .backgroundColor(row.item.type === '收入' ?
         $r('app.color.income_gold') : $r('app.color.expense_red'))
       .margin({ right: 10 })
 
-      Text(item.name)
+      Text(row.item.name)
         .fontSize(16)
         .fontColor($r('app.color.text_primary'))
         .layoutWeight(1)
 
-      Text(this.formatAmount(item))
+      Text(this.formatAmount(row.item))
         .fontSize(16)
         .fontWeight(FontWeight.Medium)
-        .fontColor(this.getAmountColor(item))
+        .fontColor(this.getAmountColor(row.item))
     }
     .width('100%')
     .padding({ top: 14, left: 16, bottom: 14, right: 12 })
@@ -317,17 +272,10 @@ export struct CalendarTab {
       offsetX: 0,
       offsetY: 1
     })
-    .translate({
-      // 距中心越远的卡片偏移越大 → 卡片间距随滚动弹性伸缩
-      y: Math.max(-4, Math.min(4, idx - (isPanel ? this.panelCenterIdx : this.inlineCenterIdx))) *
-        (isPanel ? this.panelGapStretch : this.inlineGapStretch)
-    })
-    .animation({ curve: AnimationConfig.SPRING })
-    .margin({ bottom: 8 })
   }
 
   @Builder
-  DayBillListBody(isPanel: boolean) {
+  DayBillListBody() {
     if (this.dayBills.length === 0) {
       Column() {
         SymbolGlyph($r('sys.symbol.calendar'))
@@ -343,40 +291,21 @@ export struct CalendarTab {
       .justifyContent(FlexAlign.Center)
       .layoutWeight(1)
     } else {
-      List() {
-        ForEach(this.dayBills, (item: BillItem, idx: number) => {
-          ListItem() {
-            this.DayBillRow(item, isPanel, idx)
-          }
-        }, (item: BillItem) => item.id.toString())
+      List({ space: 8 }) {
+        Repeat<BillItem>(this.dayBills)
+          .each((row: RepeatItem<BillItem>) => {
+            ListItem() {
+              this.DayBillRow(row)
+            }
+          })
+          .key((item: BillItem) => item.id.toString())
+          .virtualScroll()
       }
       .width('100%')
       .layoutWeight(1)
       .backgroundColor(Color.Transparent)
-      .onScrollIndex((first: number, last: number, center: number) => {
-        if (isPanel) {
-          this.panelCenterIdx = center;
-        } else {
-          this.inlineCenterIdx = center;
-        }
-      })
-      .onDidScroll((scrollOffset: number, scrollState: ScrollState) => {
-        // 滚动速度越大间距拉伸越明显，限制最大幅度
-        const target: number = Math.max(-6, Math.min(6, scrollOffset * 0.45));
-        if (isPanel) {
-          this.panelGapStretch = this.panelGapStretch * 0.5 + target * 0.5;
-        } else {
-          this.inlineGapStretch = this.inlineGapStretch * 0.5 + target * 0.5;
-        }
-      })
-      .onScrollStop(() => {
-        // 停止滚动时间距弹回原状
-        if (isPanel) {
-          this.panelGapStretch = 0;
-        } else {
-          this.inlineGapStretch = 0;
-        }
-      })
+      .edgeEffect(EdgeEffect.Spring)
+      .chainAnimation(true)
     }
   }
 
@@ -389,6 +318,7 @@ export struct CalendarTab {
           SymbolGlyph($r('sys.symbol.chevron_left'))
             .fontSize(22)
             .fontColor([this.brandMain])
+            .accessibilityText('上个月')
             .scale({ x: this.pressedPillKey === 'prev' ? 0.8 : 1, y: this.pressedPillKey === 'prev' ? 0.8 : 1 })
             .animation({ curve: MotionCurves.PRESS })
             .onTouch((event: TouchEvent) => {
@@ -411,6 +341,7 @@ export struct CalendarTab {
           SymbolGlyph($r('sys.symbol.chevron_right'))
             .fontSize(22)
             .fontColor([this.brandMain])
+            .accessibilityText('下个月')
             .scale({ x: this.pressedPillKey === 'next' ? 0.8 : 1, y: this.pressedPillKey === 'next' ? 0.8 : 1 })
             .animation({ curve: MotionCurves.PRESS })
             .onTouch((event: TouchEvent) => {
@@ -525,13 +456,15 @@ export struct CalendarTab {
                 })
               }
             },
-            (item: CalendarDay, index: number) => `${this.refreshKey}_${index}`
+            (item: CalendarDay, index: number) => `${this.currentYear}_${this.currentMonth}_${item.hasBill}_${item.isToday}_${index}`
           )
         }
         .columnsTemplate('1fr 1fr 1fr 1fr 1fr 1fr 1fr')
         .rowsTemplate('1fr 1fr 1fr 1fr 1fr 1fr')
         .width('100%')
         .height(252)
+        .onAppear(() => { this.showCalendar(); })
+        .translate({ x: this.gridShift })
         .opacity(this.gridOpacity)
         .scale({ x: this.gridScale, y: this.gridScale })
       }
@@ -585,7 +518,8 @@ export struct CalendarTab {
             // 记录触摸起始位置
             this.touchStartY = event.touches[0].y;
           } else if (event.type === TouchType.Up) {
-            const deltaY = event.touches[0].y - this.touchStartY;
+            if (event.changedTouches.length === 0) return;
+            const deltaY = event.changedTouches[0].y - this.touchStartY;
             // 滑动距离超过 30vp 才触发切换
             if (Math.abs(deltaY) > 30) {
               if (deltaY > 0) {
@@ -599,7 +533,7 @@ export struct CalendarTab {
           }
         })
 
-        this.DayBillListBody(false)
+        this.DayBillListBody()
       }
       .width('100%')
       .layoutWeight(1)
@@ -615,7 +549,7 @@ export struct CalendarTab {
     .width('100%')
     .height('100%')
     .backgroundColor(this.embedded ? Color.Transparent : $r('app.color.bg_main'))
-    .padding(this.getRootPadding()) // ✅ 底部增加 50vp 空白
+    .padding(this.getRootPadding())
 
     // ===== 放大弹层：遮罩 + 居中账单面板（从原位置飞入视野中央） =====
     if (this.billPanelExpanded) {
@@ -658,7 +592,7 @@ export struct CalendarTab {
         .width('100%')
         .margin({ bottom: 12 })
 
-        this.DayBillListBody(true)
+        this.DayBillListBody()
       }
       .width('88%')
       .height('68%')
@@ -670,13 +604,13 @@ export struct CalendarTab {
       .transition(TransitionEffect.asymmetric(
         // 出现：从原位置原尺寸弹性放大飞入中央
         TransitionEffect.translate({ x: this.panelFlyX, y: this.panelFlyY })
-          .combine(TransitionEffect.scale({ x: this.panelScaleX, y: this.panelScaleY }))
-          .animation({ curve: AnimationConfig.SPRING_SOFT }),
+          .animation({ curve: AnimationConfig.SPRING_SOFT })
+          .combine(TransitionEffect.scale({ x: this.panelScaleX, y: this.panelScaleY })),
         // 消失：飞回原位置原尺寸的同时淡出，短时长避免尾帧滞留
         TransitionEffect.translate({ x: this.panelFlyX, y: this.panelFlyY })
+          .animation({ duration: 240, curve: Curve.EaseInOut })
           .combine(TransitionEffect.scale({ x: this.panelScaleX, y: this.panelScaleY }))
           .combine(TransitionEffect.OPACITY)
-          .animation({ duration: 240, curve: Curve.EaseInOut })
       ))
     }
     }

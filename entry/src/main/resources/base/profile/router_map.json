@@ -1,4 +1,4 @@
-﻿{
+{
   "routerMap": [
     {
       "buildFunction": "AssetDetailPageBuilder",
@@ -74,6 +74,26 @@
       "buildFunction": "EarningTimerPageBuilder",
       "name": "EarningTimerPage",
       "pageSourceFile": "src/main/ets/pages/EarningTimerPage.ets"
+    },
+    {
+      "buildFunction": "PendingPageBuilder",
+      "name": "PendingPage",
+      "pageSourceFile": "src/main/ets/pages/PendingPage.ets"
+    },
+    {
+      "buildFunction": "ExpectedIncomePageBuilder",
+      "name": "ExpectedIncomePage",
+      "pageSourceFile": "src/main/ets/pages/ExpectedIncomePage.ets"
+    },
+    {
+      "buildFunction": "ReimbursePageBuilder",
+      "name": "ReimbursePage",
+      "pageSourceFile": "src/main/ets/pages/ReimbursePage.ets"
+    },
+    {
+      "buildFunction": "SplitBillPageBuilder",
+      "name": "SplitBillPage",
+      "pageSourceFile": "src/main/ets/pages/SplitBillPage.ets"
     }
   ]
 }

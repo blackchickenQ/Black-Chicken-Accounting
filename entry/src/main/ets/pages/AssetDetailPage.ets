@@ -8,6 +8,9 @@ import { BrandSignals, DeviceSignals, WealthSignals } from '../common/V2Signals'
 interface AssetCategory {
   name: string;
   amount: number;
+  type?: string;
+  initial?: number;
+  archived?: boolean;
 }
 
 // ========== 输入弹窗（保留 controller 但不使用 close） ==========
@@ -167,7 +170,7 @@ struct AssetDetailPage {
             return;
           }
           animateTo({ curve: AnimationConfig.SPRING }, () => {
-            this.assetList.push({ name, amount });
+            this.assetList.push({ name: name, amount: amount, initial: amount });
             this.assetList = [...this.assetList];
           });
           this.saveAssetData();
@@ -206,7 +209,7 @@ struct AssetDetailPage {
             return;
           }
           animateTo({ curve: AnimationConfig.SPRING }, () => {
-            this.assetList[idx] = { name, amount };
+            this.assetList[idx] = { name: name, amount: amount, type: item.type, initial: item.initial, archived: item.archived };
             this.assetList = [...this.assetList];
           });
           this.saveAssetData();
@@ -269,6 +272,7 @@ struct AssetDetailPage {
           .fontSize(24)
           .fontWeight(FontWeight.Bold)
           .fontColor([$r('app.color.text_primary')])
+          .accessibilityText('返回')
           .scale({ x: this.pressedChipKey === 'back' ? 0.8 : 1, y: this.pressedChipKey === 'back' ? 0.8 : 1 })
           .animation({ curve: MotionCurves.PRESS })
           .onTouch((event: TouchEvent) => {
@@ -294,10 +298,7 @@ struct AssetDetailPage {
             .fontSize(15)
             .fontWeight(FontWeight.Medium)
             .fontColor(this.brandMain)
-          Image($r('sys.media.ohos_ic_public_arrow_right'))
-            .width(16)
-            .height(16)
-            .fillColor(this.brandMain)
+          SymbolGlyph($r('sys.symbol.chevron_right')).fontSize(16).fontColor([this.brandMain])
         }
         .padding({ left: 8, right: 4, top: 4, bottom: 4 })
         .scale({ x: this.pressedChipKey === 'manage' ? 0.9 : 1, y: this.pressedChipKey === 'manage' ? 0.9 : 1 })
@@ -343,6 +344,7 @@ struct AssetDetailPage {
           SymbolGlyph(this.amountVisible ? $r('sys.symbol.eye') : $r('sys.symbol.eye_slash'))
             .fontSize(22)
             .fontColor([$r('app.color.text_secondary')])
+            .accessibilityText(this.amountVisible ? '隐藏金额' : '显示金额')
             .margin({ left: 12 })
             .onClick(() => {
               this.amountVisible = !this.amountVisible;
@@ -393,19 +395,15 @@ struct AssetDetailPage {
                   .fontColor($r('app.color.text_primary'))
                   .margin({ right: 12 })
 
-                Image($r('sys.media.ohos_ic_public_edit'))
-                  .width(20)
-                  .height(20)
-                  .fillColor(this.brandMain)
+                SymbolGlyph($r('sys.symbol.square_and_pencil')).fontSize(20).fontColor([this.brandMain])
+                  .accessibilityText('编辑')
                   .onClick(() => {
                     this.openEditDialog(item);
                   })
                   .margin({ right: 8 })
 
-                Image($r('sys.media.ohos_ic_public_remove'))
-                  .width(20)
-                  .height(20)
-                  .fillColor($r('app.color.expense_red'))
+                SymbolGlyph($r('sys.symbol.trash')).fontSize(20).fontColor([$r('app.color.expense_red')])
+                  .accessibilityText('删除')
                   .onClick(() => {
                     this.deleteCategory(item);
                   })
@@ -417,8 +415,8 @@ struct AssetDetailPage {
               .shadow({ radius: 4, color: $r('app.color.shadow_color'), offsetX: 0, offsetY: 1 })
               .margin({ bottom: 8 })
               .transition(TransitionEffect.OPACITY
-                .combine(TransitionEffect.scale({ x: 0.9, y: 0.9 }))
-                .animation({ curve: AnimationConfig.SPRING }))
+                .animation({ curve: AnimationConfig.SPRING })
+                .combine(TransitionEffect.scale({ x: 0.9, y: 0.9 })))
             }
           },
           (item: AssetCategory, index: number) => item.name + '_' + item.amount + '_' + this.refreshKey   // ✅ 复合 key（含金额，金额变化时触发该行刷新）

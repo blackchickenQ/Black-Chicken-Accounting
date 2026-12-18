@@ -3,7 +3,7 @@ import dataPreferences from '@ohos.data.preferences';
 import { loadEggCoins } from '../common/Gameplay';
 import { LedgerItem, DEFAULT_LEDGER_ID, AnimationConfig } from './Index';
 import { HandIcon } from '../common/HandIcon';
-import { MotionCurves } from '../common/Motion';
+import { MotionCurves, MotionDuration } from '../common/Motion';
 import { DeviceSignals, BrandSignals } from '../common/V2Signals';
 import {
   CheckInData,
@@ -60,7 +60,7 @@ struct PlaygroundPage {
   @Local ledgers: LedgerItem[] = [];
   @Local selectedLedgerId: number = DEFAULT_LEDGER_ID;
   @Local ledgerChosen: boolean = false;
-  @Local headerIn: boolean = false;
+  @Local headerIn: boolean = true;
   @Local contentReady: boolean = false;
   @Local eggBadgeScale: number = 1;
   @Local treeSway: number = -4;
@@ -69,10 +69,16 @@ struct PlaygroundPage {
   @Local betaPulse: number = 1;
   @Local pressedTag: string = '';
   @Local pressedChipKey: string = '';  // 按压中的胶囊按钮 key（Q弹缩放反馈）
+  private idleAnimating: boolean = false;  // 待机无限动画是否运行（页面隐藏时停止）
   private context = this.getUIContext().getHostContext() as common.UIAbilityContext;
 
-  async aboutToAppear(): Promise<void> {
-    // 灵动待机动画：摇钱树摇摆 / 吞金兽悬浮 / 盲盒起伏 / Beta 徽标呼吸
+  // 灵动待机动画：摇钱树摇摆 / 吞金兽悬浮 / 盲盒起伏 / Beta 徽标呼吸
+  // 仅在页面可见时运行，隐藏或退后台时停止，避免不可见节点持续占用渲染与功耗
+  private startIdleAnimations(): void {
+    if (this.idleAnimating) {
+      return;
+    }
+    this.idleAnimating = true;
     animateTo({ duration: 1500, curve: Curve.EaseInOut, iterations: -1, playMode: PlayMode.Alternate }, () => {
       this.treeSway = 4;
     });
@@ -85,10 +91,25 @@ struct PlaygroundPage {
     animateTo({ duration: 900, curve: Curve.EaseInOut, iterations: -1, playMode: PlayMode.Alternate }, () => {
       this.betaPulse = 1.1;
     });
-    // 标题栏滑入
-    setTimeout(() => {
-      this.headerIn = true;
-    }, 50);
+  }
+
+  private stopIdleAnimations(): void {
+    if (!this.idleAnimating) {
+      return;
+    }
+    this.idleAnimating = false;
+    // 用一次短动画覆盖属性，打断无限往复循环并回到静止基准位
+    animateTo({ duration: MotionDuration.INSTANT, curve: Curve.EaseOut }, () => {
+      this.treeSway = -4;
+      this.guardianBob = 0;
+      this.boxBob = 0;
+      this.betaPulse = 1;
+    });
+  }
+
+  async aboutToAppear(): Promise<void> {
+    this.startIdleAnimations();
+    // 页面入场统一交给 Navigation 系统转场，标题栏不再单独做滑入（避免与整页转场叠加）
     await this.loadLedgers();
     const saved = await loadPlaygroundLedgerId(this.context);
     let savedValid = false;
@@ -371,6 +392,7 @@ struct PlaygroundPage {
               .fontSize(24)
               .fontWeight(FontWeight.Bold)
               .fontColor([$r('app.color.text_primary')])
+              .accessibilityText('返回')
               .scale({ x: this.pressedChipKey === 'back' ? 0.8 : 1, y: this.pressedChipKey === 'back' ? 0.8 : 1 })
               .animation({ curve: MotionCurves.PRESS })
               .onTouch((event: TouchEvent) => {
@@ -929,7 +951,7 @@ struct PlaygroundPage {
                   })
                     .type(InputType.NUMBER_DECIMAL)
                     .fontSize(13)
-                    .height(36)
+                    .constraintSize({ minHeight: 36 })
                     .backgroundColor($r('app.color.category_btn_bg'))
                     .borderRadius(8)
                     .padding({ left: 10, right: 10 })
@@ -1073,8 +1095,8 @@ struct PlaygroundPage {
           .borderRadius(24)
           .backgroundColor($r('app.color.card_bg'))
           .transition(TransitionEffect.OPACITY
-            .combine(TransitionEffect.scale({ x: 0.92, y: 0.92 }))
-            .animation({ curve: AnimationConfig.SPRING_SOFT }))
+            .animation({ curve: AnimationConfig.SPRING_SOFT })
+            .combine(TransitionEffect.scale({ x: 0.92, y: 0.92 })))
         }
         .width('100%')
         .height('100%')
@@ -1093,6 +1115,12 @@ struct PlaygroundPage {
     .backgroundColor($r('app.color.bg_main'))
     .onReady((ctx: NavDestinationContext) => {
       this.pathStack = ctx.pathStack;
+    })
+    .onShown(() => {
+      this.startIdleAnimations();
+    })
+    .onHidden(() => {
+      this.stopIdleAnimations();
     })
   }
 

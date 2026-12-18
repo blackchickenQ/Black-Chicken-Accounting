@@ -7,9 +7,10 @@ import { fileUri } from '@kit.CoreFileKit';
 import { uniformTypeDescriptor as utd } from '@kit.ArkData';
 import { BusinessError } from '@kit.BasicServicesKit';
 import { getCategoryColor, AnimationConfig } from './Index';
-import { MotionCurves } from '../common/Motion';
+import { MotionCurves, MotionDuration } from '../common/Motion';
 import { BrandSignals, DeviceSignals } from '../common/V2Signals';
 import { NetAssetSnapshot, NetAssetBill, loadNetAssetSnapshot, estimateNetAssetAt, monthEndTime } from '../common/NetAsset';
+import { countsAsExpense, countsAsIncome } from '../common/TxnType';
 
 interface ReportBill {
   id: number;
@@ -19,6 +20,7 @@ interface ReportBill {
   date: number;
   category: string;
   ledgerId?: number;
+  txnType?: string;
 }
 
 interface CategoryStat {
@@ -62,55 +64,77 @@ struct AnnualReportPage {
   @Local categoryStats: CategoryStat[] = [];
   @Local insights: string[] = [];
   // 年份切换动画状态：内容横向偏移与透明度
-  @Local contentShiftX: number = 40;
-  @Local contentAlpha: number = 0;
+  @Local contentShiftX: number = 0;
+  @Local contentAlpha: number = 1;
   // 按压回弹：当前按下目标的 key
   @Local pressedChipKey: string = '';
   private yearSwitching: boolean = false;
+  // 动画中累计的切换方向：动画期间不丢弃输入，结束后继续执行
+  private pendingYearDir: number = 0;
 
   aboutToAppear() {
+    // 页面入场统一交给 Navigation 系统转场，不再叠加页面级滑入/淡入（避免双重位移）
     this.loadReport();
-    // 页面入场：内容随转场从右侧轻微滑入并淡入
-    setTimeout(() => {
-      animateTo({ duration: 320, curve: AnimationConfig.SPRING_SOFT }, () => {
-        this.contentShiftX = 0;
-        this.contentAlpha = 1;
-      });
-    }, 120);
   }
 
   isCurrentYear(): boolean {
     return this.year >= new Date().getFullYear();
   }
 
-  waitMs(ms: number): Promise<void> {
-    return new Promise<void>((resolve) => {
-      setTimeout(resolve, ms);
-    });
-  }
-
-  // 年份切换：旧内容沿切换方向滑出，新内容从另一侧滑入
-  async switchYear(dir: number): Promise<void> {
-    if (this.yearSwitching) {
+  // 年份切换：动画中不丢输入，连续点击累计方向
+  switchYear(dir: number): void {
+    if (dir === 0) {
       return;
     }
+    const step: number = dir > 0 ? 1 : -1;
+    if (this.yearSwitching) {
+      const next: number = this.pendingYearDir + step;
+      this.pendingYearDir = next > 0 ? 1 : next < 0 ? -1 : 0;
+      return;
+    }
+    this.runYearSwitch(step);
+  }
+
+  // 第一段：旧内容沿切换方向滑出，用动画完成回调串联后续步骤，不用固定等待
+  private runYearSwitch(dir: number): void {
     this.yearSwitching = true;
-    animateTo({ duration: 180, curve: Curve.EaseIn }, () => {
+    animateTo({
+      duration: MotionDuration.FAST,
+      curve: Curve.EaseIn,
+      onFinish: () => {
+        this.enterSwitchedYear(dir);
+      }
+    }, () => {
       this.contentShiftX = -dir * 48;
       this.contentAlpha = 0;
     });
-    await this.waitMs(190);
+  }
+
+  // 第二段：换年并重新加载，新内容从对侧弹簧滑入
+  private enterSwitchedYear(dir: number): void {
     this.year += dir;
-    await this.loadReport();
-    animateTo({ duration: 0 }, () => {
+    this.loadReport().then(() => {
+      // 此时内容透明不可见，直接跳到对侧起点即可
       this.contentShiftX = dir * 48;
+      animateTo({
+        curve: MotionCurves.SOFT,
+        onFinish: () => {
+          this.finishYearSwitch();
+        }
+      }, () => {
+        this.contentShiftX = 0;
+        this.contentAlpha = 1;
+      });
     });
-    await this.waitMs(30);
-    animateTo({ duration: 320, curve: AnimationConfig.SPRING_SOFT }, () => {
-      this.contentShiftX = 0;
-      this.contentAlpha = 1;
-    });
+  }
+
+  private finishYearSwitch(): void {
     this.yearSwitching = false;
+    const next: number = this.pendingYearDir;
+    this.pendingYearDir = 0;
+    if (next !== 0) {
+      this.runYearSwitch(next);
+    }
   }
 
   goPrevYear() {
@@ -165,7 +189,7 @@ struct AnnualReportPage {
       curBills.forEach((bill: ReportBill) => {
         const d = new Date(bill.date);
         daySet.add(d.getDate() + d.getMonth() * 31);
-        if (bill.type === '支出') {
+        if (countsAsExpense(bill.type, bill.txnType)) {
           curExpense += bill.amount;
           catAmount[bill.category] = (catAmount[bill.category] || 0) + bill.amount;
           catCount[bill.category] = (catCount[bill.category] || 0) + 1;
@@ -174,12 +198,12 @@ struct AnnualReportPage {
             maxExpense = bill.amount;
             maxExpenseName = bill.name;
           }
-        } else if (bill.type === '收入') {
+        } else if (countsAsIncome(bill.type, bill.txnType)) {
           curIncome += bill.amount;
         }
       });
       prevBills.forEach((bill: ReportBill) => {
-        if (bill.type === '支出') {
+        if (countsAsExpense(bill.type, bill.txnType)) {
           prevExpense += bill.amount;
         }
       });
@@ -388,6 +412,7 @@ struct AnnualReportPage {
           .fontSize(24)
           .fontWeight(FontWeight.Bold)
           .fontColor([$r('app.color.text_primary')])
+          .accessibilityText('返回')
           .scale({ x: this.pressedChipKey === 'back' ? 0.8 : 1, y: this.pressedChipKey === 'back' ? 0.8 : 1 })
           .animation({ curve: MotionCurves.PRESS })
           .onTouch((event: TouchEvent) => {
@@ -442,6 +467,7 @@ struct AnnualReportPage {
         SymbolGlyph($r('sys.symbol.chevron_backward'))
           .fontSize(20)
           .fontColor([this.brandMain])
+          .accessibilityText('上一年')
           .scale({ x: this.pressedChipKey === 'prev' ? 0.8 : 1, y: this.pressedChipKey === 'prev' ? 0.8 : 1 })
           .animation({ curve: MotionCurves.PRESS })
           .onTouch((event: TouchEvent) => {
@@ -465,6 +491,7 @@ struct AnnualReportPage {
         SymbolGlyph($r('sys.symbol.chevron_right'))
           .fontSize(20)
           .fontColor(this.isCurrentYear() ? [$r('app.color.border_color')] : [this.brandMain])
+          .accessibilityText('下一年')
           .scale({ x: this.pressedChipKey === 'next' ? 0.8 : 1, y: this.pressedChipKey === 'next' ? 0.8 : 1 })
           .animation({ curve: MotionCurves.PRESS })
           .onTouch((event: TouchEvent) => {

@@ -2,6 +2,7 @@ import dataPreferences from '@ohos.data.preferences';
 import { common } from '@kit.AbilityKit';
 import { ASSET_PALETTE } from './AppTheme';
 import { BillItem } from '../pages/Index';
+import { countsAsExpense, countsAsIncome } from './TxnType';
 
 // ---------- 成就系统：勋章定义 / 等级表 / 经验值引擎 ----------
 
@@ -309,10 +310,10 @@ export async function buildCriteriaFromPrefs(context: common.UIAbilityContext): 
     const dates: number[] = [];
     for (const b of bills) {
       dates.push(b.date);
-      if (b.type === '收入') {
+      if (countsAsIncome(b.type, b.txnType)) {
         criteria.incomeCount++;
         criteria.incomeTotal += b.amount;
-      } else {
+      } else if (countsAsExpense(b.type, b.txnType)) {
         criteria.expenseTotal += b.amount;
       }
     }

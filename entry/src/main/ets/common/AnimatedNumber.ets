@@ -22,17 +22,17 @@ export struct AnimatedNumber {
   @Param durationMs: number = 800;
   // 当前显示值（帧回调驱动）
   @Local displayValue: number = 0;
+  private active: boolean = false;
   private countAnimator: AnimatorResult | null = null;
 
   aboutToAppear(): void {
-    this.displayValue = 0;
-    // 首帧延迟启动：确保组件已挂载、getUIContext 可用
-    setTimeout(() => {
-      this.animateToTarget();
-    }, 60);
+    this.active = true;
+    // 首次进入直接展示真实金额。后续变更才从当前可见金额滚动到新值。
+    this.displayValue = this.targetValue;
   }
 
   aboutToDisappear(): void {
+    this.active = false;
     this.releaseAnimator();
   }
 
@@ -43,18 +43,20 @@ export struct AnimatedNumber {
 
   releaseAnimator(): void {
     if (this.countAnimator !== null) {
-      this.countAnimator.cancel();
+      const previous = this.countAnimator;
       this.countAnimator = null;
+      previous.cancel();
     }
   }
 
   animateToTarget(): void {
+    if (!this.active) return;
+    this.releaseAnimator();
     const from: number = this.displayValue;
     const to: number = this.targetValue;
     if (from === to) {
       return;
     }
-    this.releaseAnimator();
     try {
       const options: AnimatorOptions = {
         duration: this.durationMs,
@@ -68,9 +70,10 @@ export struct AnimatedNumber {
       };
       const result: AnimatorResult = this.getUIContext().createAnimator(options);
       result.onFrame = (value: number) => {
-        this.displayValue = value;
+        if (this.countAnimator === result) this.displayValue = value;
       };
       result.onFinish = () => {
+        if (this.countAnimator !== result) return;
         this.displayValue = to;
         this.countAnimator = null;
       };
@@ -78,13 +81,14 @@ export struct AnimatedNumber {
       result.play();
     } catch (e) {
       // 帧动画创建失败时直接落到目标值，保证功能可用
+      this.releaseAnimator();
       this.displayValue = to;
     }
   }
 
   build() {
     Text(this.prefix + (this.signed && this.displayValue >= 0 ? '+' : '') + this.displayValue.toFixed(this.decimals))
-      .fontSize(this.fontSize)
+      .fontSize(this.fontSize).minFontSize(Math.min(10, this.fontSize)).maxFontSize(this.fontSize).maxLines(1)
       .fontWeight(this.fontWeight)
       .fontColor(this.fontColor)
   }

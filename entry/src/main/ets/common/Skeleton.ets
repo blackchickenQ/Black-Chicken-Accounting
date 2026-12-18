@@ -1,4 +1,6 @@
 // ---------- 骨架屏 / 空状态通用组件 ----------
+import { MotionDuration } from './Motion';
+import { AppRadius } from './AppTheme';
 // SkeletonBlock：呼吸式占位块（明暗往复脉动，比闪烁更柔和、可访问性更好）
 // BillListSkeleton：账单页首屏加载骨架（汇总卡 + 分组卡占位）
 // EmptyState：无数据空状态（图标 + 标题 + 副标题），入场淡入上浮
@@ -59,7 +61,7 @@ export struct BillListSkeleton {
     .width('100%')
     .padding(16)
     .backgroundColor($r('app.color.card_bg'))
-    .borderRadius(18)
+    .borderRadius(AppRadius.XL)
     .border({ width: 1, color: $r('app.color.border_color') })
   }
 
@@ -85,7 +87,7 @@ export struct BillListSkeleton {
       .width('100%')
       .padding(16)
       .backgroundColor($r('app.color.card_bg'))
-      .borderRadius(18)
+      .borderRadius(AppRadius.XL)
       .border({ width: 1, color: $r('app.color.border_color') })
 
       // 分组卡占位 × 2
@@ -134,8 +136,12 @@ export struct EmptyState {
     .padding({ top: 48, bottom: 48 })
     .justifyContent(FlexAlign.Center)
     .alignItems(HorizontalAlign.Center)
-    .transition(TransitionEffect.OPACITY
-      .combine(TransitionEffect.translate({ y: 18 }))
-      .animation({ duration: 380, curve: Curve.EaseOut }))
+    .transition(TransitionEffect.asymmetric(
+      // 入场减速稳定（EaseOut），退场加速收拢（FastOutLinearIn），语义与运动方向一致
+      TransitionEffect.OPACITY
+        .animation({ duration: MotionDuration.SLOW, curve: Curve.EaseOut })
+        .combine(TransitionEffect.translate({ y: 18 })),
+      TransitionEffect.OPACITY.animation({ duration: MotionDuration.FAST, curve: Curve.FastOutLinearIn })
+    ))
   }
 }

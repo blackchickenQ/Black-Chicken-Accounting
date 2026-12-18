@@ -1,5 +1,6 @@
 import dataPreferences from '@ohos.data.preferences';
 import { common } from '@kit.AbilityKit';
+import { countsAsExpense, countsAsIncome } from './TxnType';
 
 // ========== 玩法系统：鸡蛋币 / 每日任务 / 鸡窝场景 / 愿望清单 / 52周挑战 ==========
 
@@ -624,6 +625,7 @@ export interface ReportBillInput {
   type: string;    // '收入' | '支出'
   date: number;
   category: string;
+  txnType?: string;  // 业务类型，转账/借还不计入收支
 }
 
 export interface MonthlyReportData {
@@ -657,9 +659,9 @@ export function buildMonthlyReport(bills: ReportBillInput[]): MonthlyReportData 
       continue;
     }
     billCount++;
-    if (b.type === '收入') {
+    if (countsAsIncome(b.type, b.txnType)) {
       incomeTotal += b.amount;
-    } else if (b.type === '支出') {
+    } else if (countsAsExpense(b.type, b.txnType)) {
       expenseTotal += b.amount;
       const idx = categoryNames.indexOf(b.category);
       if (idx === -1) {
@@ -674,7 +676,7 @@ export function buildMonthlyReport(bills: ReportBillInput[]): MonthlyReportData 
   const last = new Date(year, month - 1, 1);
   let lastExpense = 0;
   for (const b of bills) {
-    if (b.type === '支出' && isSameMonth(b.date, last.getFullYear(), last.getMonth())) {
+    if (countsAsExpense(b.type, b.txnType) && isSameMonth(b.date, last.getFullYear(), last.getMonth())) {
       lastExpense += b.amount;
     }
   }

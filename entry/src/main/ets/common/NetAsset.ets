@@ -2,6 +2,7 @@
 // 净资产快照与历史回推估算工具（月报/年报共用，避免与 Index 的 BillItem 产生循环依赖）
 import dataPreferences from '@ohos.data.preferences';
 import { common } from '@kit.AbilityKit';
+import { countsAsExpense, countsAsIncome } from './TxnType';
 
 // 最小账单结构：仅需金额/类型/时间戳/账本 id 即可完成回推估算
 export interface NetAssetBill {
@@ -9,6 +10,7 @@ export interface NetAssetBill {
   type: string;      // '收入' | '支出'
   date: number;      // 记账时间戳
   ledgerId?: number; // 所在账本 id（可选）
+  txnType?: string;  // 业务类型（转账/借还不计入收支）
 }
 
 // 净资产快照：资产合计 / 负债合计 / 净资产
@@ -67,9 +69,9 @@ export function estimateNetAssetAt(currentNet: number, bills: NetAssetBill[],
     if (b.date < timestamp) {
       continue;
     }
-    if (b.type === '收入') {
+    if (countsAsIncome(b.type, b.txnType)) {
       incomeAfter += b.amount;
-    } else if (b.type === '支出') {
+    } else if (countsAsExpense(b.type, b.txnType)) {
       expenseAfter += b.amount;
     }
   }

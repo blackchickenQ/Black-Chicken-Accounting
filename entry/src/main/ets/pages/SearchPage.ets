@@ -2,21 +2,24 @@
 // 全屏搜索页（router_map.json 注册，Index 顶栏搜索图标进入）。
 // 关键词（用途/分类/标签）+ 类型 / 账本范围 / 分类 / 金额区间 / 日期范围 组合筛选；
 // 点击结果后经 AppStorage('pending_detail_bill_id') 通知 Index 打开账单详情。
+import { nativeSheet } from '../common/NativeSheet';
 import dataPreferences from '@ohos.data.preferences';
 import { common } from '@kit.AbilityKit';
 import { BillItem, DEFAULT_LEDGER_ID, getCategoryColor, AnimationConfig } from './Index';
 import { BrandSignals, DeviceSignals } from '../common/V2Signals';
-import { MotionCurves } from '../common/Motion';
+import { EmptyState } from '../common/Skeleton';
+import { MotionCurves, PRESS_FEEDBACK } from '../common/Motion';
 import { hapticTick } from '../common/Haptics';
+import { AppChip } from '../common/AppChip';
+import { countsAsExpense, countsAsIncome } from '../common/TxnType';
 
-const DAY_MS: number = 24 * 60 * 60 * 1000;
 const WEEK_LABELS: string[] = ['周日', '周一', '周二', '周三', '周四', '周五', '周六'];
 
-// 按日分组的结果结构（List 的 ListItemGroup 使用）
-interface SearchResultGroup {
-  key: string;
-  label: string;
-  bills: BillItem[];
+// 每天的第一笔携带日期和笔数，列表可按单笔懒加载。
+interface SearchRow {
+  bill: BillItem;
+  header: string;
+  count: number;
 }
 
 @ComponentV2
@@ -42,7 +45,21 @@ struct SearchPage {
   @Local dateStart: number = 0;
   @Local dateEnd: number = 0;
   @Local showAmountSheet: boolean = false;
+  // 结果区进场动画：筛选条件变化时淡入+轻微上滑，避免结果硬切换
+  @Local resultReveal: number = 1;
   debounceTimerId: number = -1;
+
+  @Monitor('debouncedKeyword', 'typeFilter', 'scopeFilter', 'categoryFilter', 'amountMin', 'amountMax', 'dateStart', 'dateEnd')
+  onCriteriaChanged(): void {
+    this.playResultReveal();
+  }
+
+  private playResultReveal(): void {
+    this.resultReveal = 0;
+    this.getUIContext().animateTo({ duration: 220, curve: Curve.EaseOut }, () => {
+      this.resultReveal = 1;
+    });
+  }
 
   aboutToAppear(): void {
     this.loadBills();
@@ -81,7 +98,13 @@ struct SearchPage {
     if (this.debounceTimerId >= 0) {
       clearTimeout(this.debounceTimerId);
     }
+    if (!value.trim()) {
+      this.debounceTimerId = -1;
+      this.debouncedKeyword = '';
+      return;
+    }
     this.debounceTimerId = setTimeout(() => {
+      this.debounceTimerId = -1;
       this.debouncedKeyword = this.keyword.trim();
     }, 300);
   }
@@ -111,7 +134,14 @@ struct SearchPage {
       this.amountMin.length > 0 || this.amountMax.length > 0 || this.dateRangeReady();
   }
 
-  getFilteredBills(): BillItem[] {
+  @Computed get filteredBills(): BillItem[] {
+    if (!this.hasAnyCondition()) return [];
+    const kw = this.debouncedKeyword.toLowerCase();
+    const minAmount = parseFloat(this.amountMin);
+    const maxAmount = parseFloat(this.amountMax);
+    const rangeActive = this.dateRangeReady();
+    const last = new Date(this.dateEnd);
+    const end = last.setDate(last.getDate() + 1);
     return this.bills.filter((b: BillItem) => {
       // 账本范围
       if (this.scopeFilter === '当前账本' &&
@@ -119,10 +149,9 @@ struct SearchPage {
         return false;
       }
       // 关键词（用途/分类/标签，大小写不敏感）
-      if (this.debouncedKeyword.length > 0) {
-        const kw: string = this.debouncedKeyword.toLowerCase();
+      if (kw.length > 0) {
         const inName: boolean = b.name.toLowerCase().includes(kw);
-        const inCategory: boolean = b.category.toLowerCase().includes(kw);
+        const inCategory: boolean = (b.category || '').toLowerCase().includes(kw);
         let inTags: boolean = false;
         if (b.tags && b.tags.length > 0) {
           for (const t of b.tags) {
@@ -145,8 +174,6 @@ struct SearchPage {
         return false;
       }
       // 金额区间
-      const minAmount: number = parseFloat(this.amountMin);
-      const maxAmount: number = parseFloat(this.amountMax);
       if (this.amountMin.length > 0 && !isNaN(minAmount) && b.amount < minAmount) {
         return false;
       }
@@ -154,41 +181,40 @@ struct SearchPage {
         return false;
       }
       // 日期范围（含当日）
-      if (this.dateRangeReady() &&
-        (b.date < this.dateStart || b.date >= this.dateEnd + DAY_MS)) {
+      if (rangeActive && (b.date < this.dateStart || b.date >= end)) {
         return false;
       }
       return true;
     });
   }
 
-  // 结果按日分组（倒序），供 ListItemGroup 渲染
-  buildGroups(): SearchResultGroup[] {
-    const filtered: BillItem[] = this.getFilteredBills().slice().sort((a: BillItem, b: BillItem) => b.date - a.date);
-    const groups: SearchResultGroup[] = [];
-    for (const b of filtered) {
-      const d: Date = new Date(b.date);
-      const key: string = d.getFullYear() + '-' + (d.getMonth() + 1) + '-' + d.getDate();
-      const label: string = (d.getMonth() + 1) + '月' + d.getDate() + '日 ' + WEEK_LABELS[d.getDay()];
-      const last: SearchResultGroup | undefined = groups.length > 0 ? groups[groups.length - 1] : undefined;
-      if (last !== undefined && last.key === key) {
-        last.bills.push(b);
-      } else {
-        const group: SearchResultGroup = { key: key, label: label, bills: [b] };
-        groups.push(group);
+  @Computed get resultRows(): SearchRow[] {
+    const sorted = this.filteredBills.slice().sort((a: BillItem, b: BillItem) => b.date - a.date);
+    const rows: SearchRow[] = [];
+    let dayStart = Number.POSITIVE_INFINITY;
+    let first = 0;
+    for (const bill of sorted) {
+      let header = '';
+      if (bill.date < dayStart) {
+        const date = new Date(bill.date);
+        dayStart = date.setHours(0, 0, 0, 0);
+        header = (date.getMonth() + 1) + '月' + date.getDate() + '日 ' + WEEK_LABELS[date.getDay()];
+        first = rows.length;
       }
+      rows.push({ bill: bill, header: header, count: 0 });
+      rows[first].count++;
     }
-    return groups;
+    return rows;
   }
 
-  getResultSummary(): string {
-    const filtered: BillItem[] = this.getFilteredBills();
+  @Computed get resultSummary(): string {
+    const filtered: BillItem[] = this.filteredBills;
     let expense: number = 0;
     let income: number = 0;
     for (const b of filtered) {
-      if (b.type === '收入') {
+      if (countsAsIncome(b.type, b.txnType)) {
         income += b.amount;
-      } else if (b.type === '支出') {
+      } else if (countsAsExpense(b.type, b.txnType)) {
         expense += b.amount;
       }
     }
@@ -245,16 +271,8 @@ struct SearchPage {
 
   @Builder
   filterChip(label: string, selected: boolean, onTap: () => void) {
-    Text(label)
-      .fontSize(13)
-      .fontWeight(selected ? FontWeight.Bold : FontWeight.Normal)
-      .fontColor(selected ? Color.White : $r('app.color.text_secondary'))
-      .padding({ left: 14, right: 14, top: 7, bottom: 7 })
-      .borderRadius(16)
-      .backgroundColor(selected ? this.brandMain : $r('app.color.card_bg'))
-      .border({ width: 1, color: selected ? this.brandMain : $r('app.color.border_color') })
-      .margin({ right: 8 })
-      .onClick(() => { onTap(); })
+    AppChip({ label: label, selected: selected, brandMain: this.brandMain,
+      marginBottom: 0, onTap: () => { onTap(); } })
   }
 
   @Builder
@@ -324,6 +342,8 @@ struct SearchPage {
             .fontSize(22)
             .fontWeight(FontWeight.Medium)
             .fontColor([$r('app.color.text_primary')])
+            .accessibilityText('返回')
+            .attributeModifier(PRESS_FEEDBACK)
             .onClick(() => { this.pathStack.pop(); })
 
           Row({ space: 6 }) {
@@ -345,6 +365,7 @@ struct SearchPage {
                 .fontSize(16)
                 .fontColor([$r('app.color.text_secondary')])
                 .opacity(0.6)
+                .accessibilityText('清除搜索关键词')
                 .onClick(() => { this.onKeywordChange(''); })
             }
           }
@@ -359,21 +380,25 @@ struct SearchPage {
         .padding({ left: 16, right: 16 })
         .margin({ top: this.statusBarVp + 8, bottom: 10 })
 
-        // 筛选区：类型 + 账本范围
-        Row() {
-          this.filterChip('全部', this.typeFilter === '全部', () => { this.typeFilter = '全部'; })
-          this.filterChip('支出', this.typeFilter === '支出', () => { this.typeFilter = '支出'; })
-          this.filterChip('收入', this.typeFilter === '收入', () => { this.typeFilter = '收入'; })
+        // 筛选区：类型 + 账本范围（窄屏横向滚动，避免右侧被裁切）
+        Scroll() {
+          Row() {
+            this.filterChip('全部', this.typeFilter === '全部', () => { this.typeFilter = '全部'; })
+            this.filterChip('支出', this.typeFilter === '支出', () => { this.typeFilter = '支出'; })
+            this.filterChip('收入', this.typeFilter === '收入', () => { this.typeFilter = '收入'; })
 
-          Divider()
-            .vertical(true)
-            .height(18)
-            .color($r('app.color.border_color'))
-            .margin({ left: 4, right: 12 })
+            Divider()
+              .vertical(true)
+              .height(18)
+              .color($r('app.color.border_color'))
+              .margin({ left: 4, right: 12 })
 
-          this.filterChip('全部账本', this.scopeFilter === '全部账本', () => { this.scopeFilter = '全部账本'; })
-          this.filterChip('当前账本', this.scopeFilter === '当前账本', () => { this.scopeFilter = '当前账本'; })
+            this.filterChip('全部账本', this.scopeFilter === '全部账本', () => { this.scopeFilter = '全部账本'; })
+            this.filterChip('当前账本', this.scopeFilter === '当前账本', () => { this.scopeFilter = '当前账本'; })
+          }
         }
+        .scrollable(ScrollDirection.Horizontal)
+        .scrollBar(BarState.Off)
         .width('100%')
         .padding({ left: 16, right: 16 })
         .margin({ bottom: 8 })
@@ -392,41 +417,32 @@ struct SearchPage {
         .padding({ left: 16, right: 16 })
         .margin({ bottom: 8 })
 
-        // 筛选区：金额区间 / 日期范围 / 重置
+        // 筛选区：金额区间 / 日期范围 / 重置（与前两行胶囊同一系统 Chip 样式）
         Row({ space: 8 }) {
-          Button(this.amountMin.length > 0 || this.amountMax.length > 0 ?
-            '¥ ' + (this.amountMin.length > 0 ? this.amountMin : '0') + ' - ' +
-            (this.amountMax.length > 0 ? this.amountMax : '∞') : '金额区间')
-            .fontSize(12)
-            .fontColor(this.amountMin.length > 0 || this.amountMax.length > 0 ?
-              this.brandMain : $r('app.color.text_secondary'))
-            .backgroundColor($r('app.color.card_bg'))
-            .border({
-              width: 1,
-              color: this.amountMin.length > 0 || this.amountMax.length > 0 ?
-                this.brandMain : $r('app.color.border_color')
-            })
-            .borderRadius(16)
-            .height(32)
-            .padding({ left: 12, right: 12 })
-            .onClick(() => { this.showAmountSheet = true; })
-            .bindSheet($$this.showAmountSheet, this.amountRangeSheet(), {
-              detents: [SheetSize.MEDIUM]
-            })
+          AppChip({
+            label: this.amountMin.length > 0 || this.amountMax.length > 0 ?
+              '¥ ' + (this.amountMin.length > 0 ? this.amountMin : '0') + ' - ' +
+              (this.amountMax.length > 0 ? this.amountMax : '∞') : '金额区间',
+            selected: this.amountMin.length > 0 || this.amountMax.length > 0,
+            brandMain: this.brandMain,
+            marginRight: 0,
+            marginBottom: 0,
+            onTap: () => {
+              this.showAmountSheet = true;
+            }
+          })
 
-          Button(this.dateRangeReady() ?
-            this.shortDate(this.dateStart) + ' - ' + this.shortDate(this.dateEnd) : '日期范围')
-            .fontSize(12)
-            .fontColor(this.dateRangeReady() ? this.brandMain : $r('app.color.text_secondary'))
-            .backgroundColor($r('app.color.card_bg'))
-            .border({
-              width: 1,
-              color: this.dateRangeReady() ? this.brandMain : $r('app.color.border_color')
-            })
-            .borderRadius(16)
-            .height(32)
-            .padding({ left: 12, right: 12 })
-            .onClick(() => { this.pickDateRange(); })
+          AppChip({
+            label: this.dateRangeReady() ?
+              this.shortDate(this.dateStart) + ' - ' + this.shortDate(this.dateEnd) : '日期范围',
+            selected: this.dateRangeReady(),
+            brandMain: this.brandMain,
+            marginRight: 0,
+            marginBottom: 0,
+            onTap: () => {
+              this.pickDateRange();
+            }
+          })
 
           if (this.hasAnyCondition()) {
             Button() {
@@ -437,7 +453,7 @@ struct SearchPage {
             .backgroundColor($r('app.color.card_bg'))
             .border({ width: 1, color: $r('app.color.border_color') })
             .borderRadius(16)
-            .height(32)
+            .constraintSize({ minHeight: 32 })
             .width(36)
             .padding({ left: 0, right: 0 })
             .onClick(() => { this.resetAllFilters(); })
@@ -446,9 +462,12 @@ struct SearchPage {
         .width('100%')
         .padding({ left: 16, right: 16 })
         .margin({ bottom: 10 })
+        .bindSheet($$this.showAmountSheet, this.amountRangeSheet(), nativeSheet({
+          detents: [SheetSize.MEDIUM]
+        }))
 
         // 结果摘要
-        Text(this.hasAnyCondition() || this.keyword.length > 0 ? this.getResultSummary() :
+        Text(this.hasAnyCondition() ? this.resultSummary :
           '输入关键词或设置筛选条件开始搜索')
           .fontSize(13)
           .fontColor($r('app.color.text_secondary'))
@@ -457,37 +476,56 @@ struct SearchPage {
           .margin({ bottom: 8 })
 
         // 结果列表（按日分组）
-        if (this.hasAnyCondition()) {
+        if (this.hasAnyCondition() && this.filteredBills.length === 0) {
+          Column() {
+            EmptyState({
+              emptyTitle: '没有找到匹配的账单',
+              emptySubtitle: '试试其他关键词，或调整筛选条件',
+              emptyIcon: $r('sys.symbol.magnifyingglass'),
+              iconTint: this.brandMain
+            })
+            Button('重置筛选')
+              .backgroundColor(this.brandMain)
+              .fontColor(Color.White)
+              .onClick(() => { this.resetAllFilters(); })
+          }
+          .width('100%')
+          .layoutWeight(1)
+          .justifyContent(FlexAlign.Center)
+        } else if (this.hasAnyCondition()) {
           List({ space: 0 }) {
-            ForEach(this.buildGroups(), (group: SearchResultGroup) => {
-              ListItemGroup({ header: this.groupHeader(group) }) {
-                ForEach(group.bills, (bill: BillItem) => {
-                  ListItem() {
+            Repeat<SearchRow>(this.resultRows)
+              .each((row: RepeatItem<SearchRow>) => {
+                ListItem() {
+                  Column() {
+                    if (row.item.header.length > 0) {
+                      this.groupHeader(row.item.header, row.item.count)
+                    }
                     Row() {
                       Column() { }
                       .width(8)
                       .height(8)
                       .borderRadius(4)
-                      .backgroundColor(getCategoryColor(bill.category))
+                      .backgroundColor(getCategoryColor(row.item.bill.category))
                       .margin({ right: 12 })
 
                       Column({ space: 2 }) {
-                        Text(bill.name)
+                        Text(row.item.bill.name)
                           .fontSize(16)
                           .fontColor($r('app.color.text_primary'))
                           .maxLines(1)
                           .textOverflow({ overflow: TextOverflow.Ellipsis })
-                        Text(bill.category + (bill.source !== undefined && bill.source.length > 0 ? ' · ' + bill.source : ''))
+                        Text(row.item.bill.category + (row.item.bill.source !== undefined && row.item.bill.source.length > 0 ? ' · ' + row.item.bill.source : ''))
                           .fontSize(12)
                           .fontColor($r('app.color.text_secondary'))
                       }
                       .alignItems(HorizontalAlign.Start)
                       .layoutWeight(1)
 
-                      Text((bill.type === '收入' ? '+' : '-') + bill.amount.toFixed(2))
+                      Text((row.item.bill.type === '收入' ? '+' : '-') + row.item.bill.amount.toFixed(2))
                         .fontSize(16)
                         .fontWeight(FontWeight.Medium)
-                        .fontColor(bill.type === '收入' ? $r('app.color.income_gold') : $r('app.color.expense_red'))
+                        .fontColor(row.item.bill.type === '收入' ? $r('app.color.income_gold') : $r('app.color.expense_red'))
                     }
                     .width('100%')
                     .padding({ top: 12, bottom: 12, left: 16, right: 16 })
@@ -495,16 +533,19 @@ struct SearchPage {
                     .borderRadius(12)
                     .margin({ bottom: 8 })
                   }
-                  .onClick(() => { this.openBillDetail(bill); })
-                }, (bill: BillItem) => bill.id.toString())
-              }
-            }, (group: SearchResultGroup) => group.key + '_' + group.bills.length.toString())
+                }
+                .onClick(() => { this.openBillDetail(row.item.bill); })
+              })
+              .key((row: SearchRow) => row.bill.id.toString())
+              .virtualScroll()
           }
           .width('100%')
           .layoutWeight(1)
           .padding({ left: 16, right: 16 })
           .scrollBar(BarState.Off)
           .edgeEffect(EdgeEffect.Spring)
+          .opacity(this.resultReveal)
+          .translate({ y: (1 - this.resultReveal) * 8 })
         } else {
           // 空态引导
           Column({ space: 12 }) {
@@ -540,13 +581,13 @@ struct SearchPage {
 
   // 分组头：日期 + 当日笔数
   @Builder
-  groupHeader(group: SearchResultGroup) {
+  groupHeader(label: string, count: number) {
     Row() {
-      Text(group.label)
+      Text(label)
         .fontSize(13)
         .fontWeight(FontWeight.Medium)
         .fontColor($r('app.color.text_secondary'))
-      Text(group.bills.length.toString() + ' 笔')
+      Text(count.toString() + ' 笔')
         .fontSize(11)
         .fontColor($r('app.color.text_secondary'))
         .opacity(0.7)

@@ -4,7 +4,8 @@ import { hapticTick } from '../common/Haptics';
 import { HandIcon } from '../common/HandIcon';
 import { AnimationConfig, BillItem, DEFAULT_LEDGER_ID } from './Index';
 import { SavingGoal, GoalRecord, GoalDetailParams, SavingGoalDialog } from './WealthTab';
-import { MotionCurves } from '../common/Motion';
+import { MotionCurves, staggerDelay } from '../common/Motion';
+import { AppChip } from '../common/AppChip';
 import {
   markDailyTask,
   getChallengeTemplate,
@@ -25,15 +26,9 @@ struct AmountChip {
   @Param onTap: () => void = () => {};
 
   build() {
-    Text(this.label)
-      .fontSize(14)
-      .fontWeight(FontWeight.Medium)
-      .fontColor(this.selected ? $r('app.color.text_white') : $r('app.color.text_primary'))
-      .padding({ left: 16, right: 16, top: 8, bottom: 8 })
-      .backgroundColor(this.selected ? this.brandMain : $r('app.color.category_btn_bg'))
-      .borderRadius(18)
-      .margin({ right: 8, bottom: 8 })
-      .onClick(() => { this.onTap(); })
+    AppChip({ label: this.label, selected: this.selected, brandMain: this.brandMain,
+      chipHeight: 36, chipRadius: 18, chipFontSize: 14, labelColor: $r('app.color.text_primary'),
+      onTap: () => { this.onTap(); } })
   }
 }
 
@@ -620,6 +615,7 @@ struct SavingGoalDetailPage {
           .fontSize(24)
           .fontWeight(FontWeight.Bold)
           .fontColor([$r('app.color.text_primary')])
+          .accessibilityText('返回')
           .scale({ x: this.pressedChipKey === 'back' ? 0.8 : 1, y: this.pressedChipKey === 'back' ? 0.8 : 1 })
           .animation({ curve: MotionCurves.PRESS })
           .onTouch((event: TouchEvent) => {
@@ -642,10 +638,8 @@ struct SavingGoalDetailPage {
           .textOverflow({ overflow: TextOverflow.Ellipsis })
           .layoutWeight(1)
 
-        Image($r('sys.media.ohos_ic_public_edit'))
-          .width(20)
-          .height(20)
-          .fillColor(this.brandMain)
+        SymbolGlyph($r('sys.symbol.square_and_pencil')).fontSize(20).fontColor([this.brandMain])
+          .accessibilityText('编辑')
           .scale({ x: this.pressedChipKey === 'edit' ? 0.8 : 1, y: this.pressedChipKey === 'edit' ? 0.8 : 1 })
           .animation({ curve: MotionCurves.PRESS })
           .onTouch((event: TouchEvent) => {
@@ -1016,14 +1010,15 @@ struct SavingGoalDetailPage {
                       .fontColor([$r('app.color.text_secondary')])
                       .padding(8)
                       .margin({ right: -8 })
+                      .accessibilityText('删除这条记录')
                       .onClick(() => { this.deleteRecord(r); })
                   }
                   .width('100%')
                   .padding({ top: 3, bottom: 3 })
                   .alignItems(VerticalAlign.Top)
                   .transition(TransitionEffect.OPACITY
-                    .combine(TransitionEffect.translate({ x: -24 }))
-                    .animation({ delay: index * 40, curve: AnimationConfig.SPRING_SOFT }))
+                    .animation({ delay: staggerDelay(index, 40), curve: AnimationConfig.SPRING_SOFT })
+                    .combine(TransitionEffect.translate({ x: -24 })))
                 }, (r: GoalRecord) =>
                 r.id.toString() + '_' + r.amount.toFixed(2) + '_' + r.time.toString() + '_' + r.note)
               }

@@ -11,3 +11,6 @@
 /.clang-tidy
 **/.test
 /.appanalyzer
+/.deveco
+/.deveco-cli
+/.agents

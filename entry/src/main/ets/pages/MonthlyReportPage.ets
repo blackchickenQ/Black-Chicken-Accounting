@@ -7,8 +7,9 @@ import { fileUri } from '@kit.CoreFileKit';
 import { uniformTypeDescriptor as utd } from '@kit.ArkData';
 import { util } from '@kit.ArkTS';
 import { getCategoryColor, AnimationConfig } from './Index';
-import { MotionCurves } from '../common/Motion';
+import { MotionCurves, MotionDuration } from '../common/Motion';
 import { BrandSignals, DeviceSignals } from '../common/V2Signals';
+import { countsAsExpense, countsAsIncome } from '../common/TxnType';
 import { NetAssetSnapshot, NetAssetBill, loadNetAssetSnapshot, estimateNetAssetAt, monthEndTime } from '../common/NetAsset';
 
 interface ReportBill {
@@ -19,6 +20,7 @@ interface ReportBill {
   date: number;
   category: string;
   ledgerId?: number;
+  txnType?: string;
 }
 
 interface CategoryStat {
@@ -70,34 +72,24 @@ struct MonthlyReportPage {
   @Local netAssetEnd: number = 0;
   @Local netAssetPrevEnd: number = 0;
   // 月份切换动画状态：内容横向偏移与透明度（入场从右侧淡入，切月时方向性滑动）
-  @Local contentShiftX: number = 40;
-  @Local contentAlpha: number = 0;
+  @Local contentShiftX: number = 0;
+  @Local contentAlpha: number = 1;
   // 按压回弹：当前按下目标的 key
   @Local pressedChipKey: string = '';
   // 分享海报生成中（防重复点击）
   @Local posterGenerating: boolean = false;
   private monthSwitching: boolean = false;
+  // 动画中累计的切换方向：动画期间不丢弃输入，结束后继续执行
+  private pendingMonthDir: number = 0;
 
   aboutToAppear() {
+    // 页面入场统一交给 Navigation 系统转场，不再叠加页面级滑入/淡入（避免双重位移）
     this.loadReport();
-    // 页面入场：内容随转场从右侧轻微滑入并淡入
-    setTimeout(() => {
-      animateTo({ duration: 320, curve: AnimationConfig.SPRING_SOFT }, () => {
-        this.contentShiftX = 0;
-        this.contentAlpha = 1;
-      });
-    }, 120);
   }
 
   isCurrentMonth(): boolean {
     const now = new Date();
     return this.year === now.getFullYear() && this.month === now.getMonth() + 1;
-  }
-
-  waitMs(ms: number): Promise<void> {
-    return new Promise<void>((resolve) => {
-      setTimeout(resolve, ms);
-    });
   }
 
   applyMonthDelta(delta: number) {
@@ -118,28 +110,60 @@ struct MonthlyReportPage {
     }
   }
 
-  // 月份切换：旧内容沿切换方向滑出，新内容从另一侧滑入
-  async switchMonth(dir: number): Promise<void> {
-    if (this.monthSwitching) {
+  // 月份切换：动画中不丢输入，连续点击累计方向
+  switchMonth(dir: number): void {
+    if (dir === 0) {
       return;
     }
+    const step: number = dir > 0 ? 1 : -1;
+    if (this.monthSwitching) {
+      const next: number = this.pendingMonthDir + step;
+      this.pendingMonthDir = next > 0 ? 1 : next < 0 ? -1 : 0;
+      return;
+    }
+    this.runMonthSwitch(step);
+  }
+
+  // 第一段：旧内容沿切换方向滑出，用动画完成回调串联后续步骤，不用固定等待
+  private runMonthSwitch(dir: number): void {
     this.monthSwitching = true;
-    animateTo({ duration: 180, curve: Curve.EaseIn }, () => {
+    animateTo({
+      duration: MotionDuration.FAST,
+      curve: Curve.EaseIn,
+      onFinish: () => {
+        this.enterSwitchedMonth(dir);
+      }
+    }, () => {
       this.contentShiftX = -dir * 48;
       this.contentAlpha = 0;
     });
-    await this.waitMs(190);
+  }
+
+  // 第二段：换月并重新加载，新内容从对侧弹簧滑入
+  private enterSwitchedMonth(dir: number): void {
     this.applyMonthDelta(dir);
-    await this.loadReport();
-    animateTo({ duration: 0 }, () => {
+    this.loadReport().then(() => {
+      // 此时内容透明不可见，直接跳到对侧起点即可
       this.contentShiftX = dir * 48;
+      animateTo({
+        curve: MotionCurves.SOFT,
+        onFinish: () => {
+          this.finishMonthSwitch();
+        }
+      }, () => {
+        this.contentShiftX = 0;
+        this.contentAlpha = 1;
+      });
     });
-    await this.waitMs(30);
-    animateTo({ duration: 320, curve: AnimationConfig.SPRING_SOFT }, () => {
-      this.contentShiftX = 0;
-      this.contentAlpha = 1;
-    });
+  }
+
+  private finishMonthSwitch(): void {
     this.monthSwitching = false;
+    const next: number = this.pendingMonthDir;
+    this.pendingMonthDir = 0;
+    if (next !== 0) {
+      this.runMonthSwitch(next);
+    }
   }
 
   goPrevMonth() {
@@ -195,7 +219,7 @@ struct MonthlyReportPage {
       const daySet = new Set<number>();
       curBills.forEach((bill: ReportBill) => {
         daySet.add(new Date(bill.date).getDate());
-        if (bill.type === '支出') {
+        if (countsAsExpense(bill.type, bill.txnType)) {
           curExpense += bill.amount;
           catAmount[bill.category] = (catAmount[bill.category] || 0) + bill.amount;
           catCount[bill.category] = (catCount[bill.category] || 0) + 1;
@@ -203,13 +227,13 @@ struct MonthlyReportPage {
             maxExpense = bill.amount;
             maxExpenseName = bill.name;
           }
-        } else if (bill.type === '收入') {
+        } else if (countsAsIncome(bill.type, bill.txnType)) {
           curIncome += bill.amount;
         }
       });
       const prevCatAmount: Record<string, number> = {};
       prevBills.forEach((bill: ReportBill) => {
-        if (bill.type === '支出') {
+        if (countsAsExpense(bill.type, bill.txnType)) {
           prevExpense += bill.amount;
           prevCatAmount[bill.category] = (prevCatAmount[bill.category] || 0) + bill.amount;
         }
@@ -544,6 +568,7 @@ struct MonthlyReportPage {
           .fontSize(24)
           .fontWeight(FontWeight.Bold)
           .fontColor([$r('app.color.text_primary')])
+          .accessibilityText('返回')
           .scale({ x: this.pressedChipKey === 'back' ? 0.8 : 1, y: this.pressedChipKey === 'back' ? 0.8 : 1 })
           .animation({ curve: MotionCurves.PRESS })
           .onTouch((event: TouchEvent) => {
@@ -568,6 +593,7 @@ struct MonthlyReportPage {
         SymbolGlyph($r('sys.symbol.share'))
           .fontSize(22)
           .fontColor([$r('app.color.text_primary')])
+          .accessibilityText('分享')
           .scale({ x: this.pressedChipKey === 'share' ? 0.8 : 1, y: this.pressedChipKey === 'share' ? 0.8 : 1 })
           .animation({ curve: MotionCurves.PRESS })
           .onTouch((event: TouchEvent) => {
@@ -588,6 +614,7 @@ struct MonthlyReportPage {
         SymbolGlyph($r('sys.symbol.chevron_backward'))
           .fontSize(20)
           .fontColor([this.brandMain])
+          .accessibilityText('上一月')
           .scale({ x: this.pressedChipKey === 'prev' ? 0.8 : 1, y: this.pressedChipKey === 'prev' ? 0.8 : 1 })
           .animation({ curve: MotionCurves.PRESS })
           .onTouch((event: TouchEvent) => {
@@ -611,6 +638,7 @@ struct MonthlyReportPage {
         SymbolGlyph($r('sys.symbol.chevron_right'))
           .fontSize(20)
           .fontColor(this.isCurrentMonth() ? [$r('app.color.border_color')] : [this.brandMain])
+          .accessibilityText('下一月')
           .scale({ x: this.pressedChipKey === 'next' ? 0.8 : 1, y: this.pressedChipKey === 'next' ? 0.8 : 1 })
           .animation({ curve: MotionCurves.PRESS })
           .onTouch((event: TouchEvent) => {
